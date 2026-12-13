@@ -276,22 +276,73 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				status === 400 ||
 				status === 403 ||
 				status === 404 ||
-				/trains on request data|privacy|invalid_request_error|not enabled|model_not_found|permission/i.test(
+				/unknown model|trains on request data|privacy|invalid_request_error|not enabled|model_not_found|permission|unsupported/i.test(
 					errMsg,
 				);
+			const isRateLimit =
+				status === 429 || /rate limit|quota reached|too many requests/i.test(errMsg);
+
+			let quarantineReason: string | undefined;
+			let quarantineMs: number | undefined;
+
+			if (isPolicyBlock) {
+				quarantineReason = errMsg.slice(0, 140) || `HTTP ${status}`;
+				quarantineMs = 24 * 60 * 60 * 1000;
+			} else if (isRateLimit) {
+				quarantineReason = errMsg.slice(0, 140) || "rate limited";
+				// Parse e.g. "Resets in 36m44s" or "Resets in 1h20m" if present, else default 20m.
+				const resetMatch = errMsg.match(/resets?\s+in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?/i);
+				const parsedMs = resetMatch
+					? (Number(resetMatch[1] ?? 0) * 3600 +
+							Number(resetMatch[2] ?? 0) * 60 +
+							Number(resetMatch[3] ?? 0)) *
+						1000
+					: 0;
+				quarantineMs =
+					parsedMs > 0 ? Math.min(6 * 3600_000, Math.max(5 * 60_000, parsedMs)) : 20 * 60_000;
+			}
+
 			recordTurnTelemetry(telemetry, key, {
 				isError: true,
-				quarantineReason: isPolicyBlock ? errMsg.slice(0, 140) || `HTTP ${status}` : undefined,
+				quarantineReason,
+				quarantineMs,
 			});
 			saveTelemetry(telemetry);
 			lastScanAt = 0;
-			if (isPolicyBlock && ctx.hasUI) {
-				ctx.ui.notify(
-					`Smart router quarantined ${key} for 24h (${errMsg.slice(0, 90) || `HTTP ${status}`}).`,
-					"warning",
-				);
+
+			// Immediately recover the session off the broken/rate-limited model so the next message won't stay stuck.
+			if (quarantineReason) {
+				const healthy = refreshCatalog(ctx, true);
+				const fallback = chooseRoute({
+					catalog: healthy,
+					classification: {
+						difficulty: taskState?.currentDifficulty ?? 3,
+						kind: taskState?.kind ?? "qa",
+						outputScale: "m",
+						expectedOutputTokens: OUTPUT_SCALE_TOKENS.m,
+						classifierMs: 0,
+						source: "heuristic",
+					},
+					contextTokens: ctx.getContextUsage()?.tokens ?? 0,
+					config: { ...config, switchHysteresis: 0 },
+				});
+				if (fallback) {
+					await pi.setModel(fallback.chosen.model);
+					if (fallback.chosen.model.reasoning) {
+						pi.setThinkingLevel(fallback.chosen.effort);
+					}
+					updateStatus(ctx, `router: recovered -> ${fallback.chosen.model.id}:${fallback.chosen.effort}`);
+				}
+				if (ctx.hasUI) {
+					const mins = Math.round((quarantineMs ?? 0) / 60_000);
+					const durLabel = mins >= 120 ? `${Math.round(mins / 60)}h` : `${mins}m`;
+					ctx.ui.notify(
+						`Smart router quarantined ${key} for ${durLabel} and switched to ${fallback?.chosen.model.id ?? "fallback"}.`,
+						"warning",
+					);
+				}
 			}
-			// Refresh quota immediately in case the error was a 5h/7d limit hit.
+
 			void triggerQuotaRefresh(true);
 			return;
 		}

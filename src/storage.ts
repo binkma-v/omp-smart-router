@@ -17,7 +17,7 @@ export const DEFAULT_CONFIG: RouterConfig = {
 	classifierModels: [
 		"opencode-go/muse-ember-1.1-free",
 		"opencode-go/subq-savant-1.4-free",
-		"antigravity-cli/gemini-3.8-flash",
+		"antigravity-cli/gemini-4-hydrogen",
 		"anthropic/claude-haiku-4-5",
 	],
 	weights: {
@@ -129,25 +129,33 @@ const QUARANTINE_DURATION_MS = 24 * 60 * 60 * 1000;
 export function recordTurnTelemetry(
 	store: TelemetryStore,
 	modelKey: string,
-	obs: { tps?: number; ttftMs?: number; isError?: boolean; quarantineReason?: string },
+	obs: {
+		tps?: number;
+		ttftMs?: number;
+		isError?: boolean;
+		quarantineReason?: string;
+		quarantineMs?: number;
+	},
 ): TelemetryEntry {
 	const now = Date.now();
 	const prev = store[modelKey];
 
 	if (obs.isError) {
+		const duration = obs.quarantineMs ?? QUARANTINE_DURATION_MS;
 		const next: TelemetryEntry = {
 			emaTps: prev?.emaTps ?? 60,
 			emaTtftMs: prev?.emaTtftMs ?? 1500,
 			samples: prev?.samples ?? 0,
 			consecutiveErrors: (prev?.consecutiveErrors ?? 0) + 1,
 			lastErrorAt: now,
-			blockedUntil: obs.quarantineReason ? now + QUARANTINE_DURATION_MS : prev?.blockedUntil,
+			blockedUntil: obs.quarantineReason ? now + duration : prev?.blockedUntil,
 			blockReason: obs.quarantineReason ?? prev?.blockReason,
 			lastUsedAt: now,
 		};
 		store[modelKey] = next;
 		return next;
 	}
+
 
 
 	const validTps = obs.tps && Number.isFinite(obs.tps) && obs.tps > 2 && obs.tps < 1000 ? obs.tps : undefined;

@@ -15,7 +15,8 @@ interface ProfileRule {
 	profile: ModelProfile;
 }
 
-const NON_CHAT_PATTERN = /embed|whisper|tts|dall-e|imagen|moderation|rerank|audio-only/i;
+const NON_CHAT_PATTERN = /embed|whisper|tts|dall-e|imagen|nano-banana|moderation|rerank|audio-only/i;
+
 const TRAINING_OPT_IN_PATTERN = /(^|[-_/])contributor($|[-_/])/i;
 const FREE_NAME_PATTERN = /(^|[-_/])free($|[-_/])/i;
 const ERROR_BACKOFF_WINDOW_MS = 10 * 60 * 1000;
