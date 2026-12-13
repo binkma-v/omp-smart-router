@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { scanAvailableModels } from "../src/catalog.ts";
 import { computeProviderQuotaState, detectGatewayEndpoint } from "../src/quota.ts";
-import { chooseRoute } from "../src/scorer.ts";
+import { chooseRoute, evaluateMidTaskEscalation } from "../src/scorer.ts";
 import { DEFAULT_CONFIG } from "../src/storage.ts";
 import type { Classification, QuotaSnapshot, TelemetryStore } from "../src/types.ts";
 
@@ -314,4 +314,80 @@ providers:
 			apiKey: "demo-token-456",
 		});
 	});
+
+	test("mid-task escalation triggers on easy turn overflow, consecutive tool errors, and context growth (max 1/task)", () => {
+		const cfg = DEFAULT_CONFIG.midTaskEscalation;
+
+		// 1. Easy d2 task hitting 3 tool turns -> escalates to d3
+		const stepSig = evaluateMidTaskEscalation(
+			{
+				active: true,
+				initialDifficulty: 2,
+				currentDifficulty: 2,
+				kind: "code",
+				toolTurns: 3,
+				consecutiveToolErrors: 0,
+				escalations: 0,
+				startContextTokens: 2_000,
+			},
+			6_000,
+			cfg,
+		);
+		expect(stepSig?.trigger).toBe("step_overflow");
+		expect(stepSig?.nextDifficulty).toBe(3);
+
+		// 2. Consecutive tool errors on d3 task -> escalates to d4
+		const errSig = evaluateMidTaskEscalation(
+			{
+				active: true,
+				initialDifficulty: 3,
+				currentDifficulty: 3,
+				kind: "debug",
+				toolTurns: 2,
+				consecutiveToolErrors: 2,
+				escalations: 0,
+				startContextTokens: 5_000,
+			},
+			8_000,
+			cfg,
+		);
+		expect(errSig?.trigger).toBe("tool_errors");
+		expect(errSig?.nextDifficulty).toBe(4);
+
+		// 3. Sudden +16k context growth on easy d2 task -> escalates to d3
+		const ctxSig = evaluateMidTaskEscalation(
+			{
+				active: true,
+				initialDifficulty: 2,
+				currentDifficulty: 2,
+				kind: "qa",
+				toolTurns: 2,
+				consecutiveToolErrors: 0,
+				escalations: 0,
+				startContextTokens: 2_000,
+			},
+			18_500,
+			cfg,
+		);
+		expect(ctxSig?.trigger).toBe("context_growth");
+		expect(ctxSig?.nextDifficulty).toBe(3);
+
+		// 4. Respects maxEscalationsPerTask cap (no thrashing)
+		const capped = evaluateMidTaskEscalation(
+			{
+				active: true,
+				initialDifficulty: 2,
+				currentDifficulty: 3,
+				kind: "code",
+				toolTurns: 5,
+				consecutiveToolErrors: 3,
+				escalations: 1,
+				startContextTokens: 2_000,
+			},
+			25_000,
+			cfg,
+		);
+		expect(capped).toBeUndefined();
+	});
 });
+

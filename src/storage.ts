@@ -31,8 +31,14 @@ export const DEFAULT_CONFIG: RouterConfig = {
 	cacheKeepContextTokens: 16_000,
 	freeModelEffort: "max",
 	allowTrainingModels: false,
+	midTaskEscalation: {
+		enabled: true,
+		easyTurnLimit: 3,
+		toolErrorThreshold: 2,
+		contextGrowthTokens: 14_000,
+		maxEscalationsPerTask: 1,
+	},
 	modelOverrides: {},
-
 };
 
 function readJsonSafe<T>(filePath: string): Partial<T> | undefined {
@@ -71,7 +77,12 @@ export function loadConfig(): RouterConfig {
 			...DEFAULT_CONFIG.weights,
 			...(raw.weights ?? {}),
 		},
+		midTaskEscalation: {
+			...DEFAULT_CONFIG.midTaskEscalation,
+			...(raw.midTaskEscalation ?? {}),
+		},
 		modelOverrides: {
+
 			...DEFAULT_CONFIG.modelOverrides,
 			...(raw.modelOverrides ?? {}),
 		},

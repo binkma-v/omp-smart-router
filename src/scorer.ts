@@ -2,9 +2,13 @@ import {
 	type CandidateEvaluation,
 	type Classification,
 	DIFFICULTY_MIN_INTELLIGENCE,
+	type Difficulty,
 	type DiscoveredModel,
 	EFFORT_LEVELS,
 	type EffortLevel,
+	type EscalationSignal,
+	type MidTaskEscalationConfig,
+	type MidTaskState,
 	type RouteDecision,
 	type RouterConfig,
 	THINKING_TOKEN_RATIO,
@@ -232,3 +236,56 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 		alternatives,
 	};
 }
+
+/**
+ * Evaluate whether an active multi-turn tool-calling task has proven harder than initially classified
+ * and should escalate to a stronger (model, effort) before the next turn executes.
+ */
+export function evaluateMidTaskEscalation(
+	state: MidTaskState,
+	contextTokens: number,
+	cfg: MidTaskEscalationConfig,
+): EscalationSignal | undefined {
+	if (!cfg.enabled || !state.active) return undefined;
+	if (state.escalations >= cfg.maxEscalationsPerTask) return undefined;
+	if (state.currentDifficulty >= 5) return undefined;
+
+	const contextDelta = Math.max(0, contextTokens - state.startContextTokens);
+
+	// 1. Consecutive tool errors indicate the current tier is struggling to resolve the task.
+	if (state.consecutiveToolErrors >= cfg.toolErrorThreshold) {
+		const next = Math.min(5, Math.max(3, state.currentDifficulty + 1)) as Difficulty;
+		return {
+			trigger: "tool_errors",
+			nextDifficulty: next,
+			detail: `${state.consecutiveToolErrors} consecutive tool-error turns -> d${next}`,
+		};
+	}
+
+	// 2. An easy (d1/d2) task still executing tool loops after easyTurnLimit turns is not trivial.
+	if (state.initialDifficulty <= 2 && state.toolTurns >= cfg.easyTurnLimit) {
+		const next: Difficulty = contextDelta >= cfg.contextGrowthTokens ? 4 : 3;
+		return {
+			trigger: "step_overflow",
+			nextDifficulty: Math.max(state.currentDifficulty + 1, next) as Difficulty,
+			detail: `d${state.initialDifficulty} task reached ${state.toolTurns} tool turns -> d${Math.max(state.currentDifficulty + 1, next)}`,
+		};
+	}
+
+	// 3. Sudden large context ingestion on an easy task (e.g., reading large source files / logs).
+	if (
+		state.initialDifficulty <= 2 &&
+		state.toolTurns >= 2 &&
+		contextDelta >= cfg.contextGrowthTokens
+	) {
+		const next = Math.max(state.currentDifficulty + 1, 3) as Difficulty;
+		return {
+			trigger: "context_growth",
+			nextDifficulty: next,
+			detail: `context grew +${Math.round(contextDelta / 1000)}k tok on d${state.initialDifficulty} task -> d${next}`,
+		};
+	}
+
+	return undefined;
+}
+

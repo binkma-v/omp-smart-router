@@ -121,6 +121,37 @@ export interface ModelOverride {
 	disabled?: boolean;
 }
 
+export type EscalationTrigger = "step_overflow" | "tool_errors" | "context_growth";
+
+export interface MidTaskEscalationConfig {
+	enabled: boolean;
+	/** Escalate easy (d1/d2) tasks that still require tool calls after this many tool turns. */
+	easyTurnLimit: number;
+	/** Escalate after this many consecutive tool-error turns on any non-frontier task. */
+	toolErrorThreshold: number;
+	/** Escalate easy (d1/d2) tasks when context grows by at least this many tokens during the task. */
+	contextGrowthTokens: number;
+	/** Maximum mid-task escalations allowed per user prompt (default: 1 to protect KV cache). */
+	maxEscalationsPerTask: number;
+}
+
+export interface MidTaskState {
+	active: boolean;
+	initialDifficulty: Difficulty;
+	currentDifficulty: Difficulty;
+	kind: TaskKind;
+	toolTurns: number;
+	consecutiveToolErrors: number;
+	escalations: number;
+	startContextTokens: number;
+}
+
+export interface EscalationSignal {
+	trigger: EscalationTrigger;
+	nextDifficulty: Difficulty;
+	detail: string;
+}
+
 export interface RouterConfig {
 	enabled: boolean;
 	/** Providers eligible for routing (default: your 4 annual-plan providers). */
@@ -157,7 +188,10 @@ export interface RouterConfig {
 	freeModelEffort: EffortLevel;
 	/** Whether to allow `*-contributor` models that require opting in to training on request data (default: false). */
 	allowTrainingModels: boolean;
+	/** Automatic mid-task escalation rules when a task proves harder than initially classified. */
+	midTaskEscalation: MidTaskEscalationConfig;
 	/** Per-model manual overrides keyed by `${provider}/${id}`. */
+
 
 
 	modelOverrides: Record<string, ModelOverride>;

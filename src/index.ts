@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { scanAvailableModels } from "./catalog.ts";
 import { classifyPrompt } from "./classifier.ts";
 import { fetchQuotaSnapshot, formatQuotaReport } from "./quota.ts";
-import { chooseRoute } from "./scorer.ts";
+import { chooseRoute, evaluateMidTaskEscalation } from "./scorer.ts";
 import {
 	CONFIG_PATH,
 	loadConfig,
@@ -14,13 +14,15 @@ import {
 	saveQuotaSnapshot,
 	saveTelemetry,
 } from "./storage.ts";
-import type {
-	DiscoveredModel,
-	EffortLevel,
-	QuotaSnapshot,
-	RouteDecision,
-	RouterConfig,
-	TelemetryStore,
+import {
+	type DiscoveredModel,
+	type EffortLevel,
+	type MidTaskState,
+	OUTPUT_SCALE_TOKENS,
+	type QuotaSnapshot,
+	type RouteDecision,
+	type RouterConfig,
+	type TelemetryStore,
 } from "./types.ts";
 
 const STATUS_KEY = "smart-router";
@@ -101,6 +103,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	let catalog: DiscoveredModel[] = [];
 	let lastScanAt = 0;
 	let lastDecision: RouteDecision | undefined;
+	let taskState: MidTaskState | undefined;
 	let turnStartedAt: number | undefined;
 	let turnModelKey: string | undefined;
 	const pinnedSessions = new Set<string>();
@@ -223,6 +226,17 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			pi.setThinkingLevel(decision.chosen.effort);
 		}
 
+		taskState = {
+			active: true,
+			initialDifficulty: classification.difficulty,
+			currentDifficulty: classification.difficulty,
+			kind: classification.kind,
+			toolTurns: 0,
+			consecutiveToolErrors: 0,
+			escalations: 0,
+			startContextTokens: contextTokens,
+		};
+
 		updateStatus(ctx, formatDecisionSummary(decision));
 	});
 
@@ -241,9 +255,8 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		const key =
 			turnModelKey ??
 			(assistant.provider && assistant.model ? `${assistant.provider}/${assistant.model}` : undefined);
-		if (!key) return;
 
-		if (assistant.stopReason === "error") {
+		if (key && assistant.stopReason === "error") {
 			const errMsg = assistant.errorMessage ?? "";
 			const status = assistant.errorStatus;
 			const isPolicyBlock =
@@ -272,12 +285,72 @@ export default function smartRouter(pi: ExtensionAPI): void {
 
 		const elapsedMs = turnStartedAt ? Date.now() - turnStartedAt : 0;
 		const outputTokens = assistant.usage?.output ?? 0;
-		if (outputTokens >= 25 && elapsedMs > 300) {
+		if (key && outputTokens >= 25 && elapsedMs > 300) {
 			const tps = outputTokens / (elapsedMs / 1000);
 			recordTurnTelemetry(telemetry, key, { tps });
 			saveTelemetry(telemetry);
 		}
 		turnStartedAt = undefined;
+
+		// Mid-task escalation: only runs when tools were invoked (i.e. another turn is coming).
+		if (!taskState?.active || event.toolResults.length === 0 || !config.enabled) return;
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (pinnedSessions.has(sessionId)) return;
+
+		taskState.toolTurns += 1;
+		const hadToolError = event.toolResults.some((r) => Boolean(r.isError));
+		taskState.consecutiveToolErrors = hadToolError ? taskState.consecutiveToolErrors + 1 : 0;
+
+		const contextTokens = ctx.getContextUsage()?.tokens ?? taskState.startContextTokens;
+		const signal = evaluateMidTaskEscalation(taskState, contextTokens, config.midTaskEscalation);
+		if (!signal) return;
+
+		const models = refreshCatalog(ctx);
+		const currentModelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+		const escalatedDecision = chooseRoute({
+			catalog: models,
+			classification: {
+				difficulty: signal.nextDifficulty,
+				kind: taskState.kind,
+				outputScale: signal.nextDifficulty >= 4 ? "l" : "m",
+				expectedOutputTokens:
+					signal.nextDifficulty >= 4 ? OUTPUT_SCALE_TOKENS.l : OUTPUT_SCALE_TOKENS.m,
+				classifierMs: 0,
+				source: "heuristic",
+			},
+			currentModelKey,
+			contextTokens,
+			// Bypass anti-flapping hysteresis during an explicit mid-task escalation.
+			config: { ...config, switchHysteresis: 0 },
+		});
+
+		if (!escalatedDecision) return;
+
+		if (escalatedDecision.switchedModel) {
+			const ok = await pi.setModel(escalatedDecision.chosen.model);
+			if (!ok) return;
+		}
+		if (escalatedDecision.chosen.model.reasoning) {
+			pi.setThinkingLevel(escalatedDecision.chosen.effort);
+		}
+
+		taskState.escalations += 1;
+		taskState.currentDifficulty = signal.nextDifficulty;
+		taskState.consecutiveToolErrors = 0;
+		lastDecision = {
+			...escalatedDecision,
+			reason: `mid-task escalation (${signal.detail}) -> ${escalatedDecision.chosen.model.id}:${escalatedDecision.chosen.effort}`,
+		};
+
+		const tag = `router: escalated (${signal.trigger}) · ${escalatedDecision.chosen.model.id}:${escalatedDecision.chosen.effort}`;
+		updateStatus(ctx, tag);
+		if (ctx.hasUI) {
+			ctx.ui.notify(`Smart router escalated mid-task: ${lastDecision.reason}`, "info");
+		}
+	});
+
+	pi.on("agent_end", async () => {
+		if (taskState) taskState.active = false;
 	});
 
 	pi.registerCommand("router", {

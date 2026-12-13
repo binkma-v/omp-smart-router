@@ -48,13 +48,22 @@ Switching models mid-session invalidates the previous provider's prompt KV cache
 - **Hard / research turn (`d4..d5`)**: Escalates immediately to a frontier model at `high` / `xhigh`.
 - **Switch hysteresis**: Prevents flapping back and forth between similarly scored models.
 
-### 3. Dynamic Free & Promotional Model Scanning
+### 3. Mid-Task Escalation (When a Task Turns Out Harder Mid-Flight)
+If a task was initially classified as easy (`d1/d2`) and handed to a free/fast model, `omp-smart-router` monitors each tool-calling turn (`turn_end`) and automatically escalates to a stronger `(model, effort)` before the next turn when it detects:
+- **Step overflow**: an easy task is still running tool calls after `3` turns;
+- **Consecutive tool errors**: `2` consecutive tool-error turns on any non-frontier tier;
+- **Context growth**: context balloons by `>= 14k` tokens mid-task (e.g., pulling in large source files or logs).
+
+Capped at **1 escalation per prompt** by default (`midTaskEscalation.maxEscalationsPerTask: 1`) so it never thrashes KV cache.
+
+### 4. Dynamic Free & Promotional Model Scanning
 Model catalogs change constantly — providers frequently roll out time-limited free or contributor preview models (e.g., `*-free`, `*-contributor`, `$0` Meta/open previews).
 - Re-scans `ctx.modelRegistry.getAvailable()` automatically (every 10 minutes or via `/router scan`).
 - Filters out non-chat / embedding models automatically.
 - Automatically tags `$0` / promotional models into the zero-cost pool and drops them cleanly once a promo ends.
 
-### 4. Live 5-Hour & 7-Day Quota Pacing (Local + Remote Gateway)
+### 5. Live 5-Hour & 7-Day Quota Pacing (Local + Remote Gateway)
+
 Refreshes provider quota windows asynchronously in the background (0ms added to your turns):
 - **Works on remote machines too**: Automatically detects an `omp` `auth-gateway` (`transport: pi-native`) from `~/.omp/agent/models.yml` (both YAML and JSON) and queries `GET /v1/usage`, falling back to local `omp usage --json --no-extensions`.
 - **Exhaustion avoidance (`>= 96%`)**: Immediately routes traffic away from exhausted 5h/7d windows until reset.
