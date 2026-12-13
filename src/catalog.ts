@@ -89,7 +89,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 			baseTps: 90,
 			baseTtftMs: 1100,
 			prefillTps: 50_000,
-			quotaWeight: 1.25,
+			quotaWeight: 0.85,
 			tier: "frontier",
 		},
 	},
