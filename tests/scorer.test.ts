@@ -48,6 +48,12 @@ const SAMPLE_MODELS: Model<Api>[] = [
 		ctx: 262_144,
 		efforts: ["minimal", "low", "medium", "high", "xhigh", "max"],
 	}),
+	fakeModel("opencode-go", "subq-savant-1.4-free", {
+		input: 0,
+		output: 0,
+		ctx: 4_194_304,
+		efforts: ["low", "high", "max"],
+	}),
 	fakeModel("opencode-go", "beam-contributor", {
 		input: 0,
 		output: 0,
@@ -94,18 +100,20 @@ const hardResearchTurn: Classification = {
 };
 
 describe("omp-smart-router catalog, quota & scorer", () => {
-	test("scans free/promotional models, filters embeddings, and detects per-model max effort", () => {
+	test("excludes contributor training-opt-in models by default and filters embeddings", () => {
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
 		const keys = catalog.map((m) => m.key);
 		expect(keys).toContain("opencode-go/muse-ember-1.1-free");
-		expect(keys).toContain("opencode-go/beam-contributor");
+		expect(keys).toContain("opencode-go/subq-savant-1.4-free");
+		expect(keys).not.toContain("opencode-go/beam-contributor");
 		expect(keys).not.toContain("opencode-go/gemini-embedding-2");
 
-		const muse = catalog.find((m) => m.key === "opencode-go/muse-ember-1.1-free")!;
-		const beam = catalog.find((m) => m.key === "opencode-go/beam-contributor")!;
-		expect(muse.supportedEfforts).toContain("max");
-		expect(beam.supportedEfforts).not.toContain("max");
-		expect(beam.supportedEfforts).toContain("xhigh");
+		const withTraining = scanAvailableModels(
+			SAMPLE_MODELS,
+			{ ...DEFAULT_CONFIG, allowTrainingModels: true },
+			{},
+		);
+		expect(withTraining.map((m) => m.key)).toContain("opencode-go/beam-contributor");
 	});
 
 	test("routes short-context easy turn to a free model at its highest supported effort (max)", () => {
@@ -125,8 +133,14 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 	});
 
 	test("clamps free model effort to xhigh when model does not support max", () => {
-		const onlyBeam = SAMPLE_MODELS.filter((m) => m.id !== "muse-ember-1.1-free");
-		const catalog = scanAvailableModels(onlyBeam, DEFAULT_CONFIG, {});
+		const xhighFree = fakeModel("opencode-go", "fast-preview-free", {
+			input: 0,
+			output: 0,
+			ctx: 262_144,
+			efforts: ["low", "medium", "high", "xhigh"],
+		});
+		const pool = [xhighFree, ...SAMPLE_MODELS.filter((m) => !m.id.endsWith("-free"))];
+		const catalog = scanAvailableModels(pool, DEFAULT_CONFIG, {});
 		const decision = chooseRoute({
 			catalog,
 			classification: easyTurn,
@@ -135,7 +149,7 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 			config: DEFAULT_CONFIG,
 		});
 		expect(decision).toBeDefined();
-		expect(decision!.chosen.modelKey).toBe("opencode-go/beam-contributor");
+		expect(decision!.chosen.modelKey).toBe("opencode-go/fast-preview-free");
 		expect(decision!.chosen.effort).toBe("xhigh");
 	});
 
@@ -188,29 +202,23 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(["high", "xhigh", "max"]).toContain(decision!.chosen.effort);
 	});
 
-	test("avoids models with recent consecutive errors", () => {
+	test("skips quarantined models (e.g. HTTP 400 privacy/policy error) completely", () => {
 		const now = Date.now();
 		const telemetry: TelemetryStore = {
 			"opencode-go/muse-ember-1.1-free": {
 				emaTps: 120,
 				emaTtftMs: 800,
-				samples: 3,
-				consecutiveErrors: 3,
-				lastErrorAt: now - 30_000,
-				lastUsedAt: now - 30_000,
+				samples: 1,
+				consecutiveErrors: 1,
+				lastErrorAt: now - 10_000,
+				blockedUntil: now + 24 * HOUR_MS,
+				blockReason: "HTTP 400 privacy policy",
+				lastUsedAt: now - 10_000,
 			},
 		};
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, telemetry, undefined, now);
-		const decision = chooseRoute({
-			catalog,
-			classification: easyTurn,
-			currentModelKey: "antigravity-cli/gemini-4-neon",
-			contextTokens: 1_000,
-			config: DEFAULT_CONFIG,
-		});
-		expect(decision).toBeDefined();
-		expect(decision!.chosen.modelKey).not.toBe("opencode-go/muse-ember-1.1-free");
-		expect(decision!.chosen.modelKey).toBe("opencode-go/beam-contributor");
+		expect(catalog.map((m) => m.key)).not.toContain("opencode-go/muse-ember-1.1-free");
+		expect(catalog.map((m) => m.key)).toContain("opencode-go/subq-savant-1.4-free");
 	});
 
 	test("computes 5h spike pressure, 7d pacing pressure, and expiring surplus discount", () => {

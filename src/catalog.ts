@@ -16,6 +16,7 @@ interface ProfileRule {
 }
 
 const NON_CHAT_PATTERN = /embed|whisper|tts|dall-e|imagen|moderation|rerank|audio-only/i;
+const TRAINING_OPT_IN_PATTERN = /(^|[-_/])contributor($|[-_/])/i;
 const FREE_NAME_PATTERN = /(^|[-_/])free($|[-_/])/i;
 const ERROR_BACKOFF_WINDOW_MS = 10 * 60 * 1000;
 
@@ -373,10 +374,14 @@ export function scanAvailableModels(
 		seen.add(key);
 
 		if (config.modelOverrides[key]?.disabled) continue;
+		if (!config.allowTrainingModels && TRAINING_OPT_IN_PATTERN.test(model.id)) continue;
+
+		const stats = telemetry[key];
+		if (stats?.blockedUntil && stats.blockedUntil > now) continue;
 
 		const free = isFreeModel(model);
 		const profile = resolveProfile(model, free, config);
-		const stats = telemetry[key];
+
 
 		const trust = stats ? Math.min(1, stats.samples / 5) : 0;
 		const effectiveTps = stats

@@ -16,8 +16,7 @@ export const DEFAULT_CONFIG: RouterConfig = {
 	classifierTimeoutMs: 2500,
 	classifierModels: [
 		"opencode-go/muse-ember-1.1-free",
-		"opencode-go/beam-contributor",
-		"opencode-go/iceman-contributor-free",
+		"opencode-go/subq-savant-1.4-free",
 		"antigravity-cli/gemini-3.8-flash",
 		"anthropic/claude-haiku-4-5",
 	],
@@ -31,6 +30,7 @@ export const DEFAULT_CONFIG: RouterConfig = {
 	switchHysteresis: 0.14,
 	cacheKeepContextTokens: 16_000,
 	freeModelEffort: "max",
+	allowTrainingModels: false,
 	modelOverrides: {},
 
 };
@@ -105,10 +105,12 @@ export function saveQuotaSnapshot(snapshot: QuotaSnapshot): void {
 
 const EMA_ALPHA = 0.25;
 
+const QUARANTINE_DURATION_MS = 24 * 60 * 60 * 1000;
+
 export function recordTurnTelemetry(
 	store: TelemetryStore,
 	modelKey: string,
-	obs: { tps?: number; ttftMs?: number; isError?: boolean },
+	obs: { tps?: number; ttftMs?: number; isError?: boolean; quarantineReason?: string },
 ): TelemetryEntry {
 	const now = Date.now();
 	const prev = store[modelKey];
@@ -120,11 +122,14 @@ export function recordTurnTelemetry(
 			samples: prev?.samples ?? 0,
 			consecutiveErrors: (prev?.consecutiveErrors ?? 0) + 1,
 			lastErrorAt: now,
+			blockedUntil: obs.quarantineReason ? now + QUARANTINE_DURATION_MS : prev?.blockedUntil,
+			blockReason: obs.quarantineReason ?? prev?.blockReason,
 			lastUsedAt: now,
 		};
 		store[modelKey] = next;
 		return next;
 	}
+
 
 	const validTps = obs.tps && Number.isFinite(obs.tps) && obs.tps > 2 && obs.tps < 1000 ? obs.tps : undefined;
 	const validTtft =

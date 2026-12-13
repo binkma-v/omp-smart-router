@@ -244,9 +244,27 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		if (!key) return;
 
 		if (assistant.stopReason === "error") {
-			recordTurnTelemetry(telemetry, key, { isError: true });
+			const errMsg = assistant.errorMessage ?? "";
+			const status = assistant.errorStatus;
+			const isPolicyBlock =
+				status === 400 ||
+				status === 403 ||
+				status === 404 ||
+				/trains on request data|privacy|invalid_request_error|not enabled|model_not_found|permission/i.test(
+					errMsg,
+				);
+			recordTurnTelemetry(telemetry, key, {
+				isError: true,
+				quarantineReason: isPolicyBlock ? errMsg.slice(0, 140) || `HTTP ${status}` : undefined,
+			});
 			saveTelemetry(telemetry);
 			lastScanAt = 0;
+			if (isPolicyBlock && ctx.hasUI) {
+				ctx.ui.notify(
+					`Smart router quarantined ${key} for 24h (${errMsg.slice(0, 90) || `HTTP ${status}`}).`,
+					"warning",
+				);
+			}
 			// Refresh quota immediately in case the error was a 5h/7d limit hit.
 			void triggerQuotaRefresh(true);
 			return;

@@ -106,6 +106,9 @@ export interface TelemetryEntry {
 	samples: number;
 	consecutiveErrors: number;
 	lastErrorAt?: number;
+	/** Epoch ms until which this model is quarantined due to a policy/privacy/400/403/404 error. */
+	blockedUntil?: number;
+	blockReason?: string;
 	lastUsedAt: number;
 }
 
@@ -152,8 +155,10 @@ export interface RouterConfig {
 	cacheKeepContextTokens: number;
 	/** Target thinking effort for free/promotional reasoning models (clamped to each model's max supported effort; default: "max"). */
 	freeModelEffort: EffortLevel;
-
+	/** Whether to allow `*-contributor` models that require opting in to training on request data (default: false). */
+	allowTrainingModels: boolean;
 	/** Per-model manual overrides keyed by `${provider}/${id}`. */
+
 
 	modelOverrides: Record<string, ModelOverride>;
 }
