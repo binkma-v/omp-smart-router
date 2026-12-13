@@ -9,8 +9,8 @@ import {
 	loadConfig,
 	loadQuotaSnapshot,
 	loadTelemetry,
+	patchConfig,
 	recordTurnTelemetry,
-	saveConfig,
 	saveQuotaSnapshot,
 	saveTelemetry,
 } from "./storage.ts";
@@ -289,16 +289,14 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			const sessionId = ctx.sessionManager.getSessionId();
 
 			if (cmd === "on") {
-				config.enabled = true;
-				saveConfig(config);
+				config = patchConfig({ enabled: true });
 				updateStatus(ctx);
 				ctx.ui.notify("Smart router enabled.", "info");
 				return;
 			}
 
 			if (cmd === "off") {
-				config.enabled = false;
-				saveConfig(config);
+				config = patchConfig({ enabled: false });
 				updateStatus(ctx);
 				ctx.ui.notify("Smart router disabled.", "info");
 				return;

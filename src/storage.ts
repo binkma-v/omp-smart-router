@@ -82,6 +82,14 @@ export function saveConfig(config: RouterConfig): void {
 	writeJsonAtomic(CONFIG_PATH, config);
 }
 
+/** Persist only explicitly changed keys so future DEFAULT_CONFIG updates aren't shadowed. */
+export function patchConfig(patch: Partial<RouterConfig>): RouterConfig {
+	const existing = readJsonSafe<RouterConfig>(CONFIG_PATH) ?? {};
+	writeJsonAtomic(CONFIG_PATH, { ...existing, ...patch });
+	return loadConfig();
+}
+
+
 export function loadTelemetry(): TelemetryStore {
 	const raw = readJsonSafe<TelemetryStore>(TELEMETRY_PATH);
 	return raw && typeof raw === "object" ? (raw as TelemetryStore) : {};
