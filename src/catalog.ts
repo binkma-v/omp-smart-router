@@ -354,6 +354,11 @@ export function scanAvailableModels(
 	const discovered: DiscoveredModel[] = [];
 	const seen = new Set<string>();
 
+	const gatewayModels =
+		quotaSnapshot?.gatewayModelIds && quotaSnapshot.gatewayModelIds.length > 0
+			? new Set(quotaSnapshot.gatewayModelIds)
+			: undefined;
+
 	const liveQuotaByProvider = new Map<string, { pressure: number; exhausted: boolean }>();
 	if (quotaSnapshot) {
 		for (const [provider, raw] of Object.entries(quotaSnapshot.providers)) {
@@ -373,7 +378,10 @@ export function scanAvailableModels(
 		if (seen.has(key)) continue;
 		seen.add(key);
 
+		// When connected via auth-gateway, skip stale bundled models not actually served by the gateway.
+		if (gatewayModels && !gatewayModels.has(key)) continue;
 		if (config.modelOverrides[key]?.disabled) continue;
+
 		if (!config.allowTrainingModels && TRAINING_OPT_IN_PATTERN.test(model.id)) continue;
 
 		const stats = telemetry[key];

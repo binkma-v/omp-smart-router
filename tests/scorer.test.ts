@@ -221,6 +221,20 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(catalog.map((m) => m.key)).toContain("opencode-go/subq-savant-1.4-free");
 	});
 
+	test("filters out stale bundled models not served by auth-gateway /v1/models", () => {
+		const now = Date.now();
+		const snapshot: QuotaSnapshot = {
+			updatedAt: now,
+			providers: {},
+			gatewayModelIds: ["opencode-go/muse-ember-1.1-free", "antigravity-cli/gemini-4-neon"],
+		};
+		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {}, snapshot, now);
+		expect(catalog.map((m) => m.key).sort()).toEqual([
+			"antigravity-cli/gemini-4-neon",
+			"opencode-go/muse-ember-1.1-free",
+		]);
+	});
+
 	test("computes 5h spike pressure, 7d pacing pressure, and expiring surplus discount", () => {
 		const now = Date.now();
 

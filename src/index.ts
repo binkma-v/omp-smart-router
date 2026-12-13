@@ -115,10 +115,13 @@ export default function smartRouter(pi: ExtensionAPI): void {
 
 		quotaRefreshInFlight = fetchQuotaSnapshot()
 			.then((next) => {
-				if (next && Object.keys(next.providers).length > 0) {
+				if (
+					next &&
+					(Object.keys(next.providers).length > 0 || (next.gatewayModelIds?.length ?? 0) > 0)
+				) {
 					quota = next;
 					saveQuotaSnapshot(quota);
-					// Force catalog rebuild on next turn so updated 5h/7d pressures apply immediately.
+					// Force catalog rebuild on next turn so updated 5h/7d pressures & gateway models apply immediately.
 					lastScanAt = 0;
 				}
 			})
@@ -174,8 +177,18 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			return;
 		}
 
-		// Kick off background quota refresh if stale (never blocks the turn).
-		void triggerQuotaRefresh(false);
+		// On cold boot before we have any cached gateway model list, wait briefly so we never hit 404 ghost models.
+		if (!quota.gatewayModelIds) {
+			const timeout = Promise.withResolvers<void>();
+			const timer = setTimeout(timeout.resolve, 1200);
+			try {
+				await Promise.race([triggerQuotaRefresh(true), timeout.promise]);
+			} finally {
+				clearTimeout(timer);
+			}
+		} else {
+			void triggerQuotaRefresh(false);
+		}
 
 		const models = refreshCatalog(ctx);
 		if (models.length === 0) return;

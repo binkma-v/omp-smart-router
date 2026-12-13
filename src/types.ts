@@ -84,7 +84,10 @@ export interface ProviderQuotaState {
 export interface QuotaSnapshot {
 	updatedAt: number;
 	providers: Record<string, ProviderQuotaState>;
+	/** Authoritative list of `${provider}/${id}` served by auth-gateway `/v1/models`, when using a gateway. */
+	gatewayModelIds?: string[];
 }
+
 
 export interface DiscoveredModel {
 	key: string; // `${provider}/${id}`

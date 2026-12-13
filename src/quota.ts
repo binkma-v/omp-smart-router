@@ -258,6 +258,31 @@ export function detectGatewayEndpoint(modelsFileContent?: string): GatewayEndpoi
 	return undefined;
 }
 
+async function fetchGatewayModelIds(
+	endpoint: GatewayEndpoint,
+	timeoutMs: number,
+): Promise<string[] | undefined> {
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	try {
+		const res = await fetch(`${endpoint.baseUrl}/v1/models`, {
+			headers: { Authorization: `Bearer ${endpoint.apiKey}` },
+			signal: controller.signal,
+		});
+		if (!res.ok) return undefined;
+		const parsed = (await res.json()) as { data?: Array<{ id?: unknown }> };
+		if (!Array.isArray(parsed.data)) return undefined;
+		const ids = parsed.data
+			.map((item) => (typeof item?.id === "string" ? item.id : undefined))
+			.filter((id): id is string => Boolean(id));
+		return ids.length > 0 ? ids : undefined;
+	} catch {
+		return undefined;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 async function fetchQuotaFromGateway(
 	endpoint: GatewayEndpoint,
 	timeoutMs: number,
@@ -281,12 +306,21 @@ async function fetchQuotaFromGateway(
 }
 
 export async function fetchQuotaSnapshot(timeoutMs = 4000): Promise<QuotaSnapshot | undefined> {
-	// 1. Prefer auth-gateway `/v1/usage` (fast ~30ms HTTP GET, works identically across local and remote gateway clients).
+	// 1. Prefer auth-gateway `/v1/usage` + `/v1/models` in parallel (fast ~30ms HTTP GET).
 	const gateway = detectGatewayEndpoint();
 	if (gateway) {
-		const fromGw = await fetchQuotaFromGateway(gateway, timeoutMs);
-		if (fromGw) return fromGw;
+		const [fromGw, modelIds] = await Promise.all([
+			fetchQuotaFromGateway(gateway, timeoutMs),
+			fetchGatewayModelIds(gateway, timeoutMs),
+		]);
+		if (fromGw) {
+			return { ...fromGw, gatewayModelIds: modelIds };
+		}
+		if (modelIds) {
+			return { updatedAt: Date.now(), providers: {}, gatewayModelIds: modelIds };
+		}
 	}
+
 
 	// 2. Fallback to local `omp usage --json --no-extensions` for direct-OAuth / local auth-broker hosts.
 	try {
