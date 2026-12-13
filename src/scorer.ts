@@ -23,6 +23,26 @@ export interface RouteInput {
 	config: RouterConfig;
 }
 
+const MIN_EFFORT: Record<Difficulty, EffortLevel> = {
+	1: "low",
+	2: "low",
+	3: "medium",
+	4: "high",
+	5: "xhigh",
+};
+
+function reasoningEfforts(item: DiscoveredModel, input: RouteInput): EffortLevel[] {
+	const { classification, currentModelKey, currentEffort } = input;
+	let floor = EFFORT_LEVELS.indexOf(MIN_EFFORT[classification.difficulty]);
+	// Preserve a stronger setting only when continuing substantive work on this model.
+	if (classification.continued && item.key === currentModelKey && currentEffort) {
+		const current = EFFORT_LEVELS.indexOf(currentEffort);
+		floor = Math.max(floor, current - (classification.stepDown ? 1 : 0));
+	}
+	const eligible = item.supportedEfforts.filter((effort) => EFFORT_LEVELS.indexOf(effort) >= floor);
+	return eligible.length ? eligible : item.supportedEfforts.slice(-1);
+}
+
 function evaluateCandidate(
 	item: DiscoveredModel,
 	effort: EffortLevel,
@@ -86,8 +106,16 @@ function evaluateCandidate(
 	const quotaTerm =
 		item.profile.quotaWeight * effectiveQuotaPressure * config.weights.quota * longContextStayDiscount;
 
-	// Small tie-breaker rewarding extra intelligence headroom when cost/speed are otherwise tied.
-	const headroomBonus = Math.min(8, Math.max(0, intelligence - minIntelligence)) * 0.015;
+	// Minimize expected loss. These are capability priors, not measured success rates.
+	const demand = classification.demand;
+	const reasoning = demand?.reasoning ?? classification.difficulty / 5;
+	const novelty = demand?.novelty ?? 0;
+	const uncertainty = demand?.uncertainty ?? 0;
+	const target = minIntelligence + 3 * novelty + 2 * uncertainty;
+	const successPrior = 1 / (1 + Math.exp((target - intelligence - 4) / 5));
+	const taskValue = (classification.difficulty ** 2 / 3) *
+		(1 + reasoning + novelty + uncertainty) * (1 - 0.35 * (demand?.execution ?? 0));
+	const failurePenalty = taskValue * (1 - successPrior);
 
 	// Cold-start exploration nudge on short sessions so newly discovered free models get real TPS samples.
 	const freeExploreBonus =
@@ -99,8 +127,8 @@ function evaluateCandidate(
 		outputTerm +
 		quotaTerm +
 		item.recentErrorPenalty +
-		exhaustedPenalty -
-		headroomBonus -
+		exhaustedPenalty +
+		failurePenalty -
 		freeExploreBonus;
 
 	return {
@@ -111,6 +139,8 @@ function evaluateCandidate(
 		isFree: item.isFree,
 		isSameModel,
 		intelligence,
+		successPrior,
+		failurePenalty,
 		estimatedPrefillTokens,
 		estimatedThinkingTokens,
 		estimatedLatencySec,
@@ -172,7 +202,7 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 				"xhigh";
 			efforts = [bestFreeEffort];
 		} else {
-			efforts = item.supportedEfforts;
+			efforts = reasoningEfforts(item, input);
 		}
 
 		for (const effort of efforts) {
@@ -213,9 +243,10 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 	if (!chosen.isSameModel && bestSameModel && !currentUnhealthy) {
 		const isLongEasy =
 			classification.difficulty <= 2 && contextTokens >= config.cacheKeepContextTokens;
-		const requiredMargin = isLongEasy ? Math.max(config.switchHysteresis, 0.35) : config.switchHysteresis;
+		const steppingDown = classification.continued && chosen.intelligence < bestSameModel.intelligence;
+		const requiredMargin = isLongEasy || steppingDown ? Math.max(config.switchHysteresis, 0.35) : config.switchHysteresis;
 
-		if (chosen.totalScore >= bestSameModel.totalScore * (1 - requiredMargin)) {
+		if ((steppingDown && !classification.stepDown) || chosen.totalScore >= bestSameModel.totalScore * (1 - requiredMargin)) {
 			chosen = bestSameModel;
 			keptCache = true;
 		}
@@ -252,6 +283,11 @@ export function evaluateMidTaskEscalation(
 
 	const contextDelta = Math.max(0, contextTokens - state.startContextTokens);
 
+	if (state.verificationFailed) {
+		const next = Math.min(5, Math.max(3, state.taskDifficulty ?? 1, state.currentDifficulty + 1)) as Difficulty;
+		return { trigger: "verification_failed", nextDifficulty: next, detail: `verification failed -> d${next}` };
+	}
+
 	// 1. Consecutive tool errors indicate the current tier is struggling to resolve the task.
 	if (state.consecutiveToolErrors >= cfg.toolErrorThreshold) {
 		const next = Math.min(5, Math.max(3, state.currentDifficulty + 1)) as Difficulty;
@@ -263,12 +299,13 @@ export function evaluateMidTaskEscalation(
 	}
 
 	// 2. An easy (d1/d2) task still executing tool loops after easyTurnLimit turns is not trivial.
-	if (state.initialDifficulty <= 2 && state.toolTurns >= cfg.easyTurnLimit) {
+	const overTime = state.startedAt !== undefined && Date.now() - state.startedAt >= 90_000;
+	if (state.initialDifficulty <= 2 && (state.toolTurns >= cfg.easyTurnLimit || overTime)) {
 		const next: Difficulty = contextDelta >= cfg.contextGrowthTokens ? 4 : 3;
 		return {
 			trigger: "step_overflow",
 			nextDifficulty: Math.max(state.currentDifficulty + 1, next) as Difficulty,
-			detail: `d${state.initialDifficulty} task reached ${state.toolTurns} tool turns -> d${Math.max(state.currentDifficulty + 1, next)}`,
+			detail: `d${state.initialDifficulty} task reached ${overTime ? "90 seconds" : state.toolTurns + " tool turns"} -> d${Math.max(state.currentDifficulty + 1, next)}`,
 		};
 	}
 

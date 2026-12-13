@@ -1,7 +1,7 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { scanAvailableModels } from "./catalog.ts";
-import { classifyPrompt } from "./classifier.ts";
+import { classifyPrompt, type PreviousTask } from "./classifier.ts";
 import { fetchQuotaSnapshot, formatQuotaReport } from "./quota.ts";
 import { chooseRoute, evaluateMidTaskEscalation } from "./scorer.ts";
 import {
@@ -16,6 +16,7 @@ import {
 } from "./storage.ts";
 import {
 	type DiscoveredModel,
+	type Difficulty,
 	type EffortLevel,
 	type MidTaskState,
 	OUTPUT_SCALE_TOKENS,
@@ -31,7 +32,9 @@ function formatDecisionSummary(decision: RouteDecision): string {
 	const { chosen, classification, contextTokens, switchedModel, keptCache } = decision;
 	const cacheTag = !switchedModel && keptCache && contextTokens >= 16_000 ? "keep-cache · " : "";
 	const tierTag = chosen.isFree ? "free" : chosen.tier;
-	return `router: d${classification.difficulty} · ${cacheTag}${chosen.model.id}:${chosen.effort} (${tierTag})`;
+	const phase = classification.phase ? "/" + classification.phase : "";
+	const task = classification.kind + phase + (classification.continued ? " ↪" : "");
+	return `router: d${classification.difficulty} · ${task} · ${cacheTag}${chosen.model.id}:${chosen.effort} (${tierTag})`;
 }
 
 function formatModelsTable(catalog: readonly DiscoveredModel[]): string {
@@ -81,6 +84,8 @@ function formatStatusReport(
 			"",
 			`Last turn: d${classification.difficulty} (${classification.kind}, out=${classification.outputScale}, ${classification.source} ${classification.classifierMs}ms)`,
 			`Chosen: ${chosen.modelKey}:${chosen.effort} | switched=${switchedModel} | keptCache=${keptCache} | ctx=${contextTokens} tok | re-prefill=${chosen.estimatedPrefillTokens} tok`,
+			"Task: " + formatDecisionSummary(lastDecision) + (classification.uncertain ? " | uncertain" : ""),
+			`Easier turns: ${classification.easierTurns ?? 0}/2 | step down: ${Boolean(classification.stepDown)} | failure penalty: ${chosen.failurePenalty.toFixed(2)}`,
 			`Reason: ${lastDecision.reason}`,
 		);
 		if (alternatives.length > 0) {
@@ -103,6 +108,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	let catalog: DiscoveredModel[] = [];
 	let lastScanAt = 0;
 	let lastDecision: RouteDecision | undefined;
+	const previousTasks: PreviousTask[] = [];
 	let taskState: MidTaskState | undefined;
 	let turnStartedAt: number | undefined;
 	let turnModelKey: string | undefined;
@@ -160,11 +166,38 @@ export default function smartRouter(pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, ctx) => {
 		if ((ctx.mode as string) === "subagent") return;
+		lastDecision = undefined;
+		taskState = undefined;
+		previousTasks.length = 0;
 		refreshCatalog(ctx, true);
 		// Non-blocking background refresh of 5h/7d quotas.
 		void triggerQuotaRefresh(true);
 		updateStatus(ctx);
 	});
+
+	const routePrompt = async (prompt: string, hasImages: boolean, ctx: ExtensionContext) => {
+		const models = refreshCatalog(ctx);
+		if (models.length === 0) return;
+		const classification = await classifyPrompt(prompt, hasImages, models, config, ctx, previousTasks);
+		const rawEffort = pi.getThinkingLevel();
+		const currentEffort: EffortLevel | undefined =
+			rawEffort === "low" ||
+			rawEffort === "medium" ||
+			rawEffort === "high" ||
+			rawEffort === "xhigh" ||
+			rawEffort === "max"
+				? rawEffort
+				: undefined;
+
+		return chooseRoute({
+			catalog: models,
+			classification,
+			currentModelKey: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+			currentEffort,
+			contextTokens: ctx.getContextUsage()?.tokens ?? 0,
+			config,
+		});
+	};
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (event.reason !== "prompt") return;
@@ -190,42 +223,9 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			void triggerQuotaRefresh(false);
 		}
 
-		const models = refreshCatalog(ctx);
-		if (models.length === 0) return;
-
-		const classification = await classifyPrompt(
-			event.prompt,
-			Boolean(event.images && event.images.length > 0),
-			models,
-			config,
-			ctx,
-		);
-
-		const currentModelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-		const rawEffort = pi.getThinkingLevel();
-		const currentEffort: EffortLevel | undefined =
-			rawEffort === "low" ||
-			rawEffort === "medium" ||
-			rawEffort === "high" ||
-			rawEffort === "xhigh" ||
-			rawEffort === "max"
-				? rawEffort
-				: undefined;
-
-
-		const contextTokens = ctx.getContextUsage()?.tokens ?? 0;
-
-		const decision = chooseRoute({
-			catalog: models,
-			classification,
-			currentModelKey,
-			currentEffort,
-			contextTokens,
-			config,
-		});
-
+		const decision = await routePrompt(event.prompt, Boolean(event.images?.length), ctx);
 		if (!decision) return;
-		lastDecision = decision;
+		const { classification, contextTokens } = decision;
 
 		if (decision.switchedModel) {
 			const ok = await pi.setModel(decision.chosen.model);
@@ -239,8 +239,12 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			pi.setThinkingLevel(decision.chosen.effort);
 		}
 
+		lastDecision = decision;
 		taskState = {
+			startedAt: Date.now(),
+			failedTurns: 0,
 			active: true,
+			taskDifficulty: classification.taskDifficulty,
 			initialDifficulty: classification.difficulty,
 			currentDifficulty: classification.difficulty,
 			kind: classification.kind,
@@ -363,6 +367,16 @@ export default function smartRouter(pi: ExtensionAPI): void {
 
 		taskState.toolTurns += 1;
 		const hadToolError = event.toolResults.some((r) => Boolean(r.isError));
+		if (hadToolError) taskState.failedTurns = (taskState.failedTurns ?? 0) + 1;
+		const failedIds = new Set(event.toolResults.filter((r) => r.isError).map((r) => r.toolCallId));
+		const failedCheck = assistant.content.some((part) => {
+			if (part.type !== "toolCall" || !failedIds.has(part.id)) return false;
+			if (/^(test|verify|lint|typecheck)$/.test(part.name)) return true;
+			if (!/^(bash|shell|exec)$/.test(part.name)) return false;
+			const command = String(part.arguments?.command ?? part.arguments?.cmd ?? "");
+			return /(?:^|&&|\|\||;|\n)\s*(?:(?:python3? -m )?pytest|(?:npm|bun|pnpm|yarn|go|cargo) (?:run )?(?:test|lint|typecheck)|tsc|make check)\b/.test(command);
+		});
+		taskState.verificationFailed = failedCheck || (hadToolError && lastDecision?.classification.phase === "verification");
 		taskState.consecutiveToolErrors = hadToolError ? taskState.consecutiveToolErrors + 1 : 0;
 
 		const contextTokens = ctx.getContextUsage()?.tokens ?? taskState.startContextTokens;
@@ -374,6 +388,12 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		const escalatedDecision = chooseRoute({
 			catalog: models,
 			classification: {
+				...lastDecision?.classification,
+				continued: true,
+				stepDown: false,
+				easierTurns: 0,
+				taskDifficulty: Math.max(signal.nextDifficulty, taskState.taskDifficulty ?? 1) as Difficulty,
+				phase: hadToolError ? "analysis" : lastDecision?.classification.phase,
 				difficulty: signal.nextDifficulty,
 				kind: taskState.kind,
 				outputScale: signal.nextDifficulty >= 4 ? "l" : "m",
@@ -383,6 +403,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				source: "heuristic",
 			},
 			currentModelKey,
+			currentEffort: lastDecision?.chosen.effort,
 			contextTokens,
 			// Bypass anti-flapping hysteresis during an explicit mid-task escalation.
 			config: { ...config, switchHysteresis: 0 },
@@ -413,8 +434,20 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("agent_end", async () => {
-		if (taskState) taskState.active = false;
+	pi.on("agent_end", async (_event, ctx) => {
+		if ((ctx.mode as string) === "subagent" || !taskState?.active || !lastDecision) return;
+		taskState.active = false;
+		const leafId = ctx.sessionManager.getLeafId();
+		if (leafId) {
+			previousTasks.push({
+				sessionId: ctx.sessionManager.getSessionId(),
+				leafId,
+				classification: lastDecision.classification,
+				toolTurns: taskState.toolTurns,
+				failedTurns: taskState.failedTurns,
+			});
+			if (previousTasks.length > 4) previousTasks.shift();
+		}
 	});
 
 	pi.registerCommand("router", {
@@ -486,22 +519,16 @@ export default function smartRouter(pi: ExtensionAPI): void {
 					ctx.ui.notify("Usage: /router dryrun <prompt>", "warning");
 					return;
 				}
-				const scanned = refreshCatalog(ctx);
-				const classification = await classifyPrompt(sample, false, scanned, config, ctx);
-				const currentModelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-				const decision = chooseRoute({
-					catalog: scanned,
-					classification,
-					currentModelKey,
-					contextTokens: ctx.getContextUsage()?.tokens ?? 0,
-					config,
-				});
+				const decision = await routePrompt(sample, false, ctx);
 				if (!decision) {
 					ctx.ui.notify("No eligible models found.", "warning");
 					return;
 				}
+				const { classification } = decision;
 				ctx.ui.notify(
 					[
+						formatDecisionSummary(decision),
+						`Estimated success (prior): ${Math.round(decision.chosen.successPrior * 100)}% | failure penalty: ${decision.chosen.failurePenalty.toFixed(2)}`,
 						`Dry run (${classification.source}, ${classification.classifierMs}ms):`,
 						decision.reason,
 						`re-prefill: ${decision.chosen.estimatedPrefillTokens} tok | est thinking: ${decision.chosen.estimatedThinkingTokens} tok | est latency: ${decision.chosen.estimatedLatencySec.toFixed(1)}s`,

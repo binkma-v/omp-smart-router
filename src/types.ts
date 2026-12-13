@@ -33,14 +33,34 @@ export const DIFFICULTY_MIN_INTELLIGENCE: Record<Difficulty, number> = {
 };
 
 
+export const TASK_PHASES = ["analysis", "design", "execution", "verification", "wrapup"] as const;
+export type TaskPhase = typeof TASK_PHASES[number];
+
+export interface TaskDemand {
+	reasoning: number;
+	novelty: number;
+	complexity: number;
+	uncertainty: number;
+	execution: number;
+	confidence: number;
+}
+
 export interface Classification {
+	demand?: TaskDemand;
+	easierTurns?: number;
+	stepDown?: boolean;
+	phase?: TaskPhase;
+	goal?: string;
+	taskDifficulty?: Difficulty;
+	uncertain?: boolean;
 	difficulty: Difficulty;
 	kind: TaskKind;
 	outputScale: OutputScale;
 	expectedOutputTokens: number;
 	classifierMs: number;
-	source: "heuristic" | "llm";
+	source: "heuristic" | "llm" | "history";
 	classifierModel?: string;
+	continued?: boolean;
 }
 
 export interface ModelProfile {
@@ -124,7 +144,7 @@ export interface ModelOverride {
 	disabled?: boolean;
 }
 
-export type EscalationTrigger = "step_overflow" | "tool_errors" | "context_growth";
+export type EscalationTrigger = "step_overflow" | "tool_errors" | "context_growth" | "verification_failed";
 
 export interface MidTaskEscalationConfig {
 	enabled: boolean;
@@ -139,6 +159,10 @@ export interface MidTaskEscalationConfig {
 }
 
 export interface MidTaskState {
+	startedAt?: number;
+	failedTurns?: number;
+	verificationFailed?: boolean;
+	taskDifficulty?: Difficulty;
 	active: boolean;
 	initialDifficulty: Difficulty;
 	currentDifficulty: Difficulty;
@@ -201,6 +225,8 @@ export interface RouterConfig {
 }
 
 export interface CandidateEvaluation {
+	successPrior: number;
+	failurePenalty: number;
 	modelKey: string;
 	model: Model<Api>;
 	effort: EffortLevel;

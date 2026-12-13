@@ -13,7 +13,7 @@ export const DEFAULT_CONFIG: RouterConfig = {
 	allowedProviders: ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"],
 	scanIntervalMs: 10 * 60 * 1000, // rescan available & promotional free models every 10 min
 	quotaRefreshIntervalMs: 3 * 60 * 1000, // refresh 5h/7d usage windows every 3 min in background
-	classifierTimeoutMs: 2500,
+	classifierTimeoutMs: 4500,
 	classifierModels: [
 		"opencode-go/muse-ember-1.1-free",
 		"opencode-go/subq-savant-1.4-free",

@@ -100,6 +100,84 @@ const hardResearchTurn: Classification = {
 };
 
 describe("omp-smart-router catalog, quota & scorer", () => {
+	test("holds a healthy model on the first easier turn, then allows a cheaper replacement", () => {
+		const input = {
+			catalog: scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {}),
+			currentModelKey: "antigravity-cli/gemini-4-neon",
+			currentEffort: "high" as const,
+			contextTokens: 500,
+			config: DEFAULT_CONFIG,
+		};
+		const classification = { ...easyTurn, continued: true };
+		const first = chooseRoute({ ...input, classification });
+		expect(first?.chosen.effort).toBe("high");
+		expect(first?.switchedModel).toBe(false);
+		const second = chooseRoute({ ...input, classification: { ...classification, stepDown: true } });
+		expect(second?.chosen.isFree).toBe(true);
+	});
+
+	test("weights risk more heavily for original reasoning than mechanical work at the same difficulty", () => {
+		const catalog = scanAvailableModels(SAMPLE_MODELS.filter((model) => model.id === "gemini-4-neon"), DEFAULT_CONFIG, {});
+		const demand = { reasoning: 0.3, novelty: 0, complexity: 0.5, uncertainty: 0, execution: 1, confidence: 1 };
+		const input = { catalog, contextTokens: 0, config: DEFAULT_CONFIG };
+		const routine = chooseRoute({ ...input, classification: { ...moderateTurn, demand } });
+		const novel = chooseRoute({ ...input, classification: {
+			...moderateTurn, demand: { ...demand, novelty: 1, execution: 0, reasoning: 1 },
+		} });
+		expect(novel!.chosen.failurePenalty).toBeGreaterThan(routine!.chosen.failurePenalty);
+	});
+
+	test("failed verification restores the full task budget on the first error", () => {
+		const signal = evaluateMidTaskEscalation({
+			active: true, initialDifficulty: 2, currentDifficulty: 2, taskDifficulty: 4,
+			verificationFailed: true, kind: "code", toolTurns: 1, consecutiveToolErrors: 1,
+			escalations: 0, startContextTokens: 1000,
+		}, 1500, DEFAULT_CONFIG.midTaskEscalation);
+		expect(signal).toMatchObject({ trigger: "verification_failed", nextDifficulty: 4 });
+	});
+
+	test("reduces effort by at most one step when verifying a complex task", () => {
+		const decision = chooseRoute({
+			catalog: scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {}),
+			classification: { ...moderateTurn, continued: true, phase: "verification", stepDown: true },
+			currentModelKey: "antigravity-cli/gemini-4-neon",
+			currentEffort: "xhigh", contextTokens: 110_000, config: DEFAULT_CONFIG,
+		});
+		expect(decision?.chosen.effort).toBe("high");
+	});
+	test("uses progressively stronger effort on Neon with a long context", () => {
+		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
+		const levels = ([1, 2, 3, 4, 5] as const).map((difficulty) => {
+			const decision = chooseRoute({
+				catalog,
+				classification: { ...hardResearchTurn, difficulty },
+				currentModelKey: "antigravity-cli/gemini-4-neon",
+				currentEffort: "low",
+				contextTokens: 110_000,
+				config: DEFAULT_CONFIG,
+			});
+			expect(decision?.switchedModel).toBe(false);
+			return decision?.chosen.effort;
+		});
+		expect(levels).toEqual(["low", "low", "medium", "high", "xhigh"]);
+	});
+
+	test("holds stronger effort on follow-ups and clamps to supported levels", () => {
+		const currentModelKey = "antigravity-cli/gemini-4-neon";
+		const route = (efforts: string[], continued: boolean) => chooseRoute({
+			catalog: scanAvailableModels([fakeModel("antigravity-cli", "gemini-4-neon", { efforts })], DEFAULT_CONFIG, {}),
+			classification: { ...moderateTurn, continued },
+			currentModelKey,
+			currentEffort: "xhigh",
+			contextTokens: 110_000,
+			config: DEFAULT_CONFIG,
+		})?.chosen.effort;
+		expect(route(["low", "medium", "high", "xhigh"], true)).toBe("xhigh");
+		expect(route(["low", "medium", "high", "xhigh"], false)).toBe("medium");
+		expect(route(["low", "high"], true)).toBe("high");
+		expect(route(["low", "high"], false)).toBe("high");
+	});
+
 	test("excludes contributor training-opt-in models by default and filters embeddings", () => {
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
 		const keys = catalog.map((m) => m.key);

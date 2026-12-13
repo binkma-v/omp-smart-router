@@ -1,0 +1,119 @@
+import { expect, mock, test } from "bun:test";
+import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { scanAvailableModels } from "../src/catalog.ts";
+import { DEFAULT_CONFIG } from "../src/storage.ts";
+
+let answer = "";
+const judge = mock(async () => ({ content: [{ type: "text", text: answer }] }));
+mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple: judge }));
+const { classifyPrompt, classifyHeuristic } = await import("../src/classifier.ts");
+
+test("uses a bounded goal only with its original judge and restores the budget after wrapup", async () => {
+	const ctx = context("private-project", "done");
+	answer = '{"d":4,"k":"code","phase":"design","goal":"redesign scheduling"}';
+	const design = await classifyPrompt("Design a scheduler", false, catalog, DEFAULT_CONFIG, ctx);
+	const state = { sessionId: "current", leafId: "1", classification: design };
+	answer = '{"d":1,"follow":true,"phase":"verification"}';
+	const check = await classifyPrompt("run checks", false, catalog, DEFAULT_CONFIG, ctx, [state]);
+	expect(check).toMatchObject({ difficulty: 4, taskDifficulty: 4, phase: "verification" });
+	expect(JSON.stringify(judge.mock.calls.at(-1))).toContain("redesign scheduling");
+	const other = catalog.map((model) => ({ ...model, key: "other" }));
+	await classifyPrompt("run checks", false, other, DEFAULT_CONFIG, ctx, [state]);
+	expect(JSON.stringify(judge.mock.calls.at(-1))).not.toContain("redesign scheduling");
+	state.classification = check;
+	answer = '{"d":1,"follow":true,"phase":"wrapup"}';
+	state.classification = await classifyPrompt("summarize results", false, catalog, DEFAULT_CONFIG, ctx, [state]);
+	expect(state.classification.difficulty).toBe(3);
+	answer = '{"d":2,"follow":true,"phase":"execution"}';
+	const resume = await classifyPrompt("finish it", false, catalog, DEFAULT_CONFIG, ctx, [state]);
+	expect(resume.difficulty).toBe(4);
+});
+
+test("raises uncertain technical tasks once and does not compound on repeated requests", async () => {
+	answer = '{"d":3,"phase":"analysis","follow":true,"uncertain":true}';
+	const ctx = context("diagnose", "done");
+	const first = await classifyPrompt("inspect the race", false, catalog, DEFAULT_CONFIG, ctx);
+	expect(first.difficulty).toBe(4);
+	const state = { sessionId: "current", leafId: "1", classification: first };
+	expect((await classifyPrompt("check again", false, catalog, DEFAULT_CONFIG, ctx, [state])).difficulty).toBe(4);
+});
+
+test("a plain continuation interrupts the easier-turn streak and makes no judge call", async () => {
+	const ctx = context("work", "done");
+	const state = { sessionId: "current", leafId: "1", classification: classifyHeuristic("设计", false) };
+	answer = '{"d":1,"follow":true,"phase":"verification"}';
+	state.classification = await classifyPrompt("verify", false, catalog, DEFAULT_CONFIG, ctx, [state]);
+	expect(state.classification.easierTurns).toBe(1);
+	const calls = judge.mock.calls.length;
+	state.classification = await classifyPrompt("继续", false, catalog, DEFAULT_CONFIG, ctx, [state]);
+	expect(judge.mock.calls.length).toBe(calls);
+	expect(state.classification.easierTurns).toBe(0);
+	state.classification = await classifyPrompt("verify", false, catalog, DEFAULT_CONFIG, ctx, [state]);
+	expect(state.classification.difficulty).toBe(4);
+});
+
+const pivot = "最重要的是改文字吧，改文字，改成general scratchpad 的，然后抽取硬件共性来做";
+const execute = "好，先加到看板里，然后开始改 intro 和 background 吧";
+const catalog = scanAvailableModels([{
+	id: "gemini-4-neon", provider: "antigravity-cli", contextWindow: 1_000_000, reasoning: true,
+} as Parameters<typeof scanAvailableModels>[0][number]], DEFAULT_CONFIG, {});
+
+function context(...turns: string[]): ExtensionContext {
+	return {
+		modelRegistry: { getApiKey: async () => "test" },
+		sessionManager: {
+			getSessionId: () => "current",
+			getBranch: () => turns.map((text, i) => ({
+				id: String(i),
+				type: "message",
+				message: { role: i % 2 ? "assistant" : "user", content: [{ type: "text", text }] },
+			})),
+		},
+	} as unknown as ExtensionContext;
+}
+
+test("rates the action independently of domain vocabulary", async () => {
+	answer = '{"d":1,"k":"qa","out":"s"}';
+	for (const topic of [pivot, execute, "CUDA theorem architecture", "classical music"]) {
+		const rating = await classifyPrompt("Count the words in " + topic, false, catalog, DEFAULT_CONFIG, context());
+		expect(rating.difficulty).toBe(1);
+	}
+	answer = '{"d":2,"reasoning":0.98,"novelty":0.9,"complexity":0.95,"uncertainty":0.7,"execution":0.1,"confidence":0.92}';
+	expect((await classifyPrompt("resolve the contradictions", false, catalog, DEFAULT_CONFIG, context())).difficulty).toBe(5);
+});
+
+test("continues on the active branch after resume and resets for independent work", async () => {
+	const ctx = context("设计方案", "可以", "继续", "已完成第一步");
+	for (const prompt of ["好", "继续", "按这个改", "go ahead"]) {
+		expect(await classifyPrompt(prompt, false, [], DEFAULT_CONFIG, ctx))
+			.toMatchObject({ difficulty: 4, continued: true });
+	}
+	const changed = context("设计方案", "完成", "只把看板改成浅色", "已修改");
+	expect((await classifyPrompt("继续", false, [], DEFAULT_CONFIG, changed)).difficulty).toBeLessThan(3);
+});
+
+test("inherits a live escalation only from the same session and branch", async () => {
+	const ctx = context("检查这里", "处理中");
+	const previous = {
+		sessionId: "current", leafId: "1",
+		classification: { ...classifyHeuristic(pivot, false), difficulty: 5 as const },
+	};
+	const follow = (state: typeof previous) => classifyPrompt("继续", false, catalog, DEFAULT_CONFIG, ctx, [state]);
+	expect((await follow(previous)).difficulty).toBe(5);
+	expect((await follow({ ...previous, sessionId: "other" })).difficulty).toBe(2);
+	expect((await follow({ ...previous, leafId: "other" })).difficulty).toBe(2);
+});
+
+test("shares recent goals and tool feedback without forwarding raw conversation", async () => {
+	const ctx = context("private-project", "private-answer", "new", "done");
+	answer = '{"d":2,"phase":"execution","follow":true}';
+	const tasks = ["1", "3"].map((leafId) => ({
+		sessionId: "current", leafId, toolTurns: 3, failedTurns: 1,
+		classification: { ...classifyHeuristic("设计方案", false), goal: "goal"+leafId, classifierModel: catalog[0]!.key },
+	}));
+	const follow = await classifyPrompt("first step", false, catalog, DEFAULT_CONFIG, ctx, tasks);
+	expect(follow).toMatchObject({ difficulty: 4, continued: true, source: "history" });
+	const data = JSON.stringify(judge.mock.calls.at(-1));
+	for (const key of ["goal1","goal3","failedTurns"]) expect(data).toContain(key);
+	expect(data).not.toContain("private-");
+});

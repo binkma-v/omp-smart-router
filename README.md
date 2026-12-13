@@ -29,11 +29,9 @@ Instead of paying unpredictable pay-as-you-go API bills (or burning your expensi
 Intelligence isn't a single scalar per model — `low`, `medium`, `high`, and `xhigh` thinking efforts behave like distinct models with very different accuracy, latency, and hidden reasoning token budgets.
 
 On every turn (`before_agent_start`):
-1. **Near-zero-cost difficulty classification**:
-   - Trivial acknowledgements (`ok`, `thanks`, `continue`, etc.) take a **0-token heuristic fast path**.
-   - Other prompts are rated `d1..d5` by the fastest available free model with `disableReasoning: true`, `maxTokens: 64`, and **only a bounded excerpt of the current prompt** (never full history), with a strict timeout and deterministic fallback.
-2. **Minimum intelligence floor**: Filters `(model, effort)` candidates that meet the required intelligence threshold for `d1..d5`.
-3. **Unified cost minimization**: Picks the candidate minimizing:
+1. **Task assessment**. The judge estimates reasoning depth, novelty, interacting constraints, uncertainty, mechanical execution and confidence. It sees the current excerpt and up to four turns of structured metadata, including generated goals from the same judge, response type and tool failure counts. Raw history and tool results stay local. After restart, missing summaries are reconstructed using local rules. The default timeout is 4.5 seconds with a 768-token generation cap including provider reasoning.
+2. **Effort and model changes**. The paid reasoning floor for `d3 / d4 / d5` is `medium / high / xhigh`, capped by support. A short “continue” inherits the active task without a judge call. A related task needs two consecutive easier assessments in routine execution, verification or wrapup before dropping one level. A new task starts fresh. Failed checks, repeated errors or easy tasks still calling tools after 90 seconds can trigger escalation.
+3. **Expected cost**. The router estimates the loss from failure alongside resource costs. Success estimates use model capability priors, with higher penalties for demanding work. They are uncalibrated. Resource terms include
    - **Cold re-prefill penalty** (token cost + prefill latency when switching models)
    - **Generated output + hidden thinking tokens** (scaled by effort level)
    - **Expected latency** (using **online EMA measured `tok/s`** from your own network/gateway)
