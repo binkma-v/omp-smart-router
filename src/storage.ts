@@ -29,7 +29,9 @@ export const DEFAULT_CONFIG: RouterConfig = {
 	},
 	switchHysteresis: 0.14,
 	cacheKeepContextTokens: 16_000,
+	freeModelEffort: "xhigh",
 	modelOverrides: {},
+
 };
 
 function readJsonSafe<T>(filePath: string): Partial<T> | undefined {

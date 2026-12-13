@@ -40,9 +40,10 @@ function evaluateCandidate(
 
 	const prefillCostUsd = (estimatedPrefillTokens / 1_000_000) * cacheWritePricePerM;
 
-	// 2. Output + hidden reasoning token budget (scales sharply with effort level).
+	// 2. Output + hidden reasoning token budget (effort sets the ceiling; actual thinking scales with difficulty).
+	const difficultyThinkingScale = 0.25 + (classification.difficulty - 1) * 0.22;
 	const estimatedThinkingTokens = item.model.reasoning
-		? Math.round(classification.expectedOutputTokens * THINKING_TOKEN_RATIO[effort])
+		? Math.round(classification.expectedOutputTokens * THINKING_TOKEN_RATIO[effort] * difficultyThinkingScale)
 		: 0;
 	const totalGeneratedTokens = classification.expectedOutputTokens + estimatedThinkingTokens;
 	const outputCostUsd = (totalGeneratedTokens / 1_000_000) * outputPricePerM;
@@ -57,7 +58,7 @@ function evaluateCandidate(
 			: (estimatedPrefillTokens / 12_000) * (item.isFree ? 0.45 : 1.0 + inputPricePerM * 0.25);
 
 	const outputPenalty =
-		(totalGeneratedTokens / 2000) * (item.isFree ? 0.12 : 0.35 + outputPricePerM * 0.06);
+		item.isFree ? 0 : (totalGeneratedTokens / 2000) * (0.35 + outputPricePerM * 0.06);
 
 	const longContextStayDiscount =
 		isSameModel && contextTokens >= config.cacheKeepContextTokens ? 0.55 : 1.0;
@@ -139,7 +140,12 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 
 	const allCandidates: CandidateEvaluation[] = [];
 	for (const item of pool) {
-		const efforts: readonly EffortLevel[] = item.model.reasoning ? EFFORT_LEVELS : ["low"];
+		const efforts: readonly EffortLevel[] = !item.model.reasoning
+			? ["low"]
+			: item.isFree
+				? [config.freeModelEffort]
+				: EFFORT_LEVELS;
+
 		for (const effort of efforts) {
 			allCandidates.push(evaluateCandidate(item, effort, input, minIntelligence));
 		}

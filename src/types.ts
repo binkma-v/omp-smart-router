@@ -146,7 +146,10 @@ export interface RouterConfig {
 	 * current model and downgrading thinking effort instead of paying a cold re-prefill.
 	 */
 	cacheKeepContextTokens: number;
+	/** Thinking effort to use for free/promotional reasoning models (default: "xhigh"). */
+	freeModelEffort: EffortLevel;
 	/** Per-model manual overrides keyed by `${provider}/${id}`. */
+
 	modelOverrides: Record<string, ModelOverride>;
 }
 

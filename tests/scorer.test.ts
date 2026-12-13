@@ -75,7 +75,7 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(meta.profile.quotaWeight).toBeLessThanOrEqual(0.05);
 	});
 
-	test("routes short-context easy turn to a free fast model at low effort", () => {
+	test("routes short-context easy turn to a free fast model at max (xhigh) effort", () => {
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
 		const decision = chooseRoute({
 			catalog,
@@ -87,9 +87,10 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		});
 		expect(decision).toBeDefined();
 		expect(decision!.chosen.isFree).toBe(true);
-		expect(decision!.chosen.effort).toBe("low");
+		expect(decision!.chosen.effort).toBe("xhigh");
 		expect(decision!.switchedModel).toBe(true);
 	});
+
 
 	test("preserves KV cache on long-context easy turn by downgrading thinking instead of switching", () => {
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});

@@ -41,7 +41,8 @@ On every turn (`before_agent_start`):
 
 ### 2. Token-Saving KV-Cache Protection on Model Switches
 Switching models mid-session invalidates the previous provider's prompt KV cache and forces a full re-prefill of the entire conversation history.
-- **Short context + easy turn**: Re-prefill cost is negligible → routes directly to a **free, high-throughput model** at `low` effort.
+- **Short context + easy turn**: Re-prefill cost is negligible → routes directly to a **free model** at **max effort (`xhigh` by default)** — free tokens shouldn't be artificially throttled to `low`!
+
 - **Long context (`>= 16k` tokens) + easy turn**: Re-prefill cost outweighs output savings → **stays on the active model (keeping KV cache warm, 0 re-prefill)** and simply **downgrades thinking effort to `low`**.
 - **Hard / research turn (`d4..d5`)**: Escalates immediately to a frontier model at `high` / `xhigh`.
 - **Switch hysteresis**: Prevents flapping back and forth between similarly scored models.
