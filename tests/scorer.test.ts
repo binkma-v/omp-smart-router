@@ -1,0 +1,247 @@
+import { describe, expect, test } from "bun:test";
+import type { Api, Model } from "@oh-my-pi/pi-ai";
+import { scanAvailableModels } from "../src/catalog.ts";
+import { computeProviderQuotaState, detectGatewayEndpoint } from "../src/quota.ts";
+import { chooseRoute } from "../src/scorer.ts";
+import { DEFAULT_CONFIG } from "../src/storage.ts";
+import type { Classification, QuotaSnapshot, TelemetryStore } from "../src/types.ts";
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+
+function fakeModel(
+	provider: string,
+	id: string,
+	opts: { input?: number; output?: number; cacheWrite?: number; ctx?: number | null; reasoning?: boolean } = {},
+): Model<Api> {
+	return {
+		id,
+		name: id,
+		api: "openai-completions",
+		provider,
+		baseUrl: "http://127.0.0.1:4000",
+		reasoning: opts.reasoning ?? true,
+		input: ["text"],
+		cost: {
+			input: opts.input ?? 2,
+			output: opts.output ?? 10,
+			cacheRead: (opts.input ?? 2) * 0.1,
+			cacheWrite: opts.cacheWrite ?? 0,
+		},
+		contextWindow: (opts.ctx === undefined ? 1_000_000 : opts.ctx) as number,
+		maxTokens: 16_384,
+	} as unknown as Model<Api>;
+}
+
+const SAMPLE_MODELS: Model<Api>[] = [
+	fakeModel("opencode-go", "muse-ember-1.1-free", { input: 0, output: 0, ctx: 262_144 }),
+	fakeModel("opencode-go", "meta-llama-5-preview", { input: 0, output: 0, ctx: 262_144 }),
+	fakeModel("opencode-go", "gemini-embedding-2", { input: 0, output: 0, ctx: null }),
+	fakeModel("antigravity-cli", "gemini-3.8-flash", { input: 0.75, output: 3.75 }),
+	fakeModel("antigravity-cli", "gemini-4-neon", { input: 3, output: 15 }),
+	fakeModel("openai-codex", "gpt-6.2-sol", { input: 2, output: 10, ctx: 500_000 }),
+	fakeModel("anthropic", "claude-opus-5-5", { input: 4, output: 20, cacheWrite: 5 }),
+];
+
+const easyTurn: Classification = {
+	difficulty: 2,
+	kind: "qa",
+	outputScale: "s",
+	expectedOutputTokens: 220,
+	classifierMs: 120,
+	source: "llm",
+};
+
+const hardResearchTurn: Classification = {
+	difficulty: 5,
+	kind: "research",
+	outputScale: "l",
+	expectedOutputTokens: 2200,
+	classifierMs: 180,
+	source: "llm",
+};
+
+describe("omp-smart-router catalog, quota & scorer", () => {
+	test("scans free/promotional models and filters out embeddings", () => {
+		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
+		const keys = catalog.map((m) => m.key);
+		expect(keys).toContain("opencode-go/muse-ember-1.1-free");
+		expect(keys).toContain("opencode-go/meta-llama-5-preview");
+		expect(keys).not.toContain("opencode-go/gemini-embedding-2");
+
+		const meta = catalog.find((m) => m.key === "opencode-go/meta-llama-5-preview")!;
+		expect(meta.isFree).toBe(true);
+		expect(meta.profile.tier).toBe("free");
+		expect(meta.profile.quotaWeight).toBeLessThanOrEqual(0.05);
+	});
+
+	test("routes short-context easy turn to a free fast model at low effort", () => {
+		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
+		const decision = chooseRoute({
+			catalog,
+			classification: easyTurn,
+			currentModelKey: "antigravity-cli/gemini-4-neon",
+			currentEffort: "high",
+			contextTokens: 1_500,
+			config: DEFAULT_CONFIG,
+		});
+		expect(decision).toBeDefined();
+		expect(decision!.chosen.isFree).toBe(true);
+		expect(decision!.chosen.effort).toBe("low");
+		expect(decision!.switchedModel).toBe(true);
+	});
+
+	test("preserves KV cache on long-context easy turn by downgrading thinking instead of switching", () => {
+		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
+		const decision = chooseRoute({
+			catalog,
+			classification: easyTurn,
+			currentModelKey: "antigravity-cli/gemini-4-neon",
+			currentEffort: "high",
+			contextTokens: 45_000,
+			config: DEFAULT_CONFIG,
+		});
+		expect(decision).toBeDefined();
+		expect(decision!.switchedModel).toBe(false);
+		expect(decision!.keptCache).toBe(true);
+		expect(decision!.chosen.modelKey).toBe("antigravity-cli/gemini-4-neon");
+		expect(decision!.chosen.effort).toBe("low");
+		expect(decision!.chosen.estimatedPrefillTokens).toBe(0);
+	});
+
+	test("escalates from free model to frontier high/xhigh on d5 research turn", () => {
+		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
+		const decision = chooseRoute({
+			catalog,
+			classification: hardResearchTurn,
+			currentModelKey: "opencode-go/muse-ember-1.1-free",
+			currentEffort: "low",
+			contextTokens: 8_000,
+			config: DEFAULT_CONFIG,
+		});
+		expect(decision).toBeDefined();
+		expect(decision!.switchedModel).toBe(true);
+		expect(decision!.chosen.tier).toBe("frontier");
+		expect(decision!.chosen.intelligence).toBeGreaterThanOrEqual(90);
+		expect(["high", "xhigh"]).toContain(decision!.chosen.effort);
+	});
+
+	test("avoids models with recent consecutive errors", () => {
+		const now = Date.now();
+		const telemetry: TelemetryStore = {
+			"opencode-go/meta-llama-5-preview": {
+				emaTps: 140,
+				emaTtftMs: 700,
+				samples: 3,
+				consecutiveErrors: 3,
+				lastErrorAt: now - 30_000,
+				lastUsedAt: now - 30_000,
+			},
+		};
+		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, telemetry, undefined, now);
+		const decision = chooseRoute({
+			catalog,
+			classification: easyTurn,
+			currentModelKey: "antigravity-cli/gemini-4-neon",
+			contextTokens: 1_000,
+			config: DEFAULT_CONFIG,
+		});
+		expect(decision).toBeDefined();
+		expect(decision!.chosen.modelKey).not.toBe("opencode-go/meta-llama-5-preview");
+		expect(decision!.chosen.modelKey).toBe("opencode-go/muse-ember-1.1-free");
+	});
+
+	test("computes 5h spike pressure, 7d pacing pressure, and expiring surplus discount", () => {
+		const now = Date.now();
+
+		const hot5h = computeProviderQuotaState(
+			"openai-codex",
+			[{ id: "5h", usedFraction: 0.88, durationMs: 5 * HOUR_MS, resetsAt: now + 3.5 * HOUR_MS }],
+			now,
+			now,
+		);
+		expect(hot5h.exhausted).toBe(false);
+		expect(hot5h.pressureMultiplier).toBeGreaterThan(2.0);
+
+		const hot7d = computeProviderQuotaState(
+			"anthropic",
+			[{ id: "7d", usedFraction: 0.85, durationMs: 7 * DAY_MS, resetsAt: now + 5 * DAY_MS }],
+			now,
+			now,
+		);
+		expect(hot7d.pressureMultiplier).toBeGreaterThan(2.2);
+
+		const surplus = computeProviderQuotaState(
+			"opencode-go",
+			[{ id: "7d", usedFraction: 0.4, durationMs: 7 * DAY_MS, resetsAt: now + 3 * HOUR_MS }],
+			now,
+			now,
+		);
+		expect(surplus.pressureMultiplier).toBeLessThan(0.8);
+	});
+
+	test("routes away from exhausted 5h/7d provider to healthy provider (including neutral Google)", () => {
+		const now = Date.now();
+		const quota: QuotaSnapshot = {
+			updatedAt: now,
+			providers: {
+				"openai-codex": computeProviderQuotaState(
+					"openai-codex",
+					[{ id: "5h", usedFraction: 0.98, durationMs: 5 * HOUR_MS, resetsAt: now + 3 * HOUR_MS }],
+					now,
+					now,
+				),
+				anthropic: computeProviderQuotaState(
+					"anthropic",
+					[{ id: "7d", usedFraction: 0.97, durationMs: 7 * DAY_MS, resetsAt: now + 2 * DAY_MS }],
+					now,
+					now,
+				),
+			},
+		};
+
+		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {}, quota, now);
+		const neon = catalog.find((m) => m.key === "antigravity-cli/gemini-4-neon")!;
+		expect(neon.quotaPressure).toBe(1.0);
+		expect(neon.quotaExhausted).toBe(false);
+
+		const decision = chooseRoute({
+			catalog,
+			classification: hardResearchTurn,
+			currentModelKey: "openai-codex/gpt-6.2-sol",
+			contextTokens: 20_000,
+			config: DEFAULT_CONFIG,
+		});
+		expect(decision).toBeDefined();
+		expect(decision!.chosen.model.provider).toBe("antigravity-cli");
+		expect(decision!.switchedModel).toBe(true);
+	});
+
+	test("parses gateway endpoint from both YAML and JSON models.yml", () => {
+		const yaml = `
+providers:
+  anthropic:
+    baseUrl: http://127.0.0.1:4000/
+    transport: pi-native
+    apiKey: demo-token-123
+`;
+		expect(detectGatewayEndpoint(yaml)).toEqual({
+			baseUrl: "http://127.0.0.1:4000",
+			apiKey: "demo-token-123",
+		});
+
+		const json = JSON.stringify({
+			providers: {
+				anthropic: {
+					baseUrl: "http://127.0.0.1:4000",
+					transport: "pi-native",
+					apiKey: "demo-token-456",
+				},
+			},
+		});
+		expect(detectGatewayEndpoint(json)).toEqual({
+			baseUrl: "http://127.0.0.1:4000",
+			apiKey: "demo-token-456",
+		});
+	});
+});

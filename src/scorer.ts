@@ -1,0 +1,202 @@
+import {
+	type CandidateEvaluation,
+	type Classification,
+	DIFFICULTY_MIN_INTELLIGENCE,
+	type DiscoveredModel,
+	EFFORT_LEVELS,
+	type EffortLevel,
+	type RouteDecision,
+	type RouterConfig,
+	THINKING_TOKEN_RATIO,
+} from "./types.ts";
+
+export interface RouteInput {
+	catalog: readonly DiscoveredModel[];
+	classification: Classification;
+	currentModelKey?: string;
+	currentEffort?: EffortLevel;
+	contextTokens: number;
+	config: RouterConfig;
+}
+
+function evaluateCandidate(
+	item: DiscoveredModel,
+	effort: EffortLevel,
+	input: RouteInput,
+	minIntelligence: number,
+): CandidateEvaluation {
+	const { classification, currentModelKey, contextTokens, config } = input;
+	const isSameModel = item.key === currentModelKey;
+	const intelligence = item.profile.intelligence[effort];
+
+	// 1. Cold re-prefill tokens & latency incurred only when switching away from the active model.
+	const estimatedPrefillTokens = isSameModel ? 0 : Math.max(0, contextTokens);
+	const prefillLatencySec =
+		estimatedPrefillTokens > 0 ? estimatedPrefillTokens / item.profile.prefillTps : 0;
+
+	const inputPricePerM = item.model.cost?.input ?? 0;
+	const cacheWritePricePerM = item.model.cost?.cacheWrite || inputPricePerM;
+	const outputPricePerM = item.model.cost?.output ?? 0;
+
+	const prefillCostUsd = (estimatedPrefillTokens / 1_000_000) * cacheWritePricePerM;
+
+	// 2. Output + hidden reasoning token budget (scales sharply with effort level).
+	const estimatedThinkingTokens = item.model.reasoning
+		? Math.round(classification.expectedOutputTokens * THINKING_TOKEN_RATIO[effort])
+		: 0;
+	const totalGeneratedTokens = classification.expectedOutputTokens + estimatedThinkingTokens;
+	const outputCostUsd = (totalGeneratedTokens / 1_000_000) * outputPricePerM;
+
+	const estimatedLatencySec =
+		item.effectiveTtftMs / 1000 + prefillLatencySec + totalGeneratedTokens / Math.max(10, item.effectiveTps);
+
+	// 3. Normalized cost components so latency, prefill waste, output tokens, and 5h/7d quota are comparable.
+	const prefillPenalty =
+		estimatedPrefillTokens === 0
+			? 0
+			: (estimatedPrefillTokens / 12_000) * (item.isFree ? 0.45 : 1.0 + inputPricePerM * 0.25);
+
+	const outputPenalty =
+		(totalGeneratedTokens / 2000) * (item.isFree ? 0.12 : 0.35 + outputPricePerM * 0.06);
+
+	const longContextStayDiscount =
+		isSameModel && contextTokens >= config.cacheKeepContextTokens ? 0.55 : 1.0;
+
+	// Apply live 5h/7d quota pressure (free models stay immune unless the account itself is exhausted).
+	const effectiveQuotaPressure = item.isFree && !item.quotaExhausted ? 1.0 : item.quotaPressure;
+	const exhaustedPenalty = item.quotaExhausted ? 25 : 0;
+
+	const latencyTerm = (estimatedLatencySec / 10) * config.weights.latency;
+	const prefillTerm = prefillPenalty * config.weights.prefillToken;
+	const outputTerm = outputPenalty * config.weights.outputToken;
+	const quotaTerm =
+		item.profile.quotaWeight * effectiveQuotaPressure * config.weights.quota * longContextStayDiscount;
+
+	// Small tie-breaker rewarding extra intelligence headroom when cost/speed are otherwise tied.
+	const headroomBonus = Math.min(8, Math.max(0, intelligence - minIntelligence)) * 0.015;
+
+	const totalScore =
+		latencyTerm +
+		prefillTerm +
+		outputTerm +
+		quotaTerm +
+		item.recentErrorPenalty +
+		exhaustedPenalty -
+		headroomBonus;
+
+	return {
+		modelKey: item.key,
+		model: item.model,
+		effort,
+		tier: item.profile.tier,
+		isFree: item.isFree,
+		isSameModel,
+		intelligence,
+		estimatedPrefillTokens,
+		estimatedThinkingTokens,
+		estimatedLatencySec,
+		estimatedTokenCost: prefillCostUsd + outputCostUsd,
+		quotaPressure: effectiveQuotaPressure,
+		totalScore,
+	};
+}
+
+function buildReason(
+	chosen: CandidateEvaluation,
+	switchedModel: boolean,
+	keptCache: boolean,
+	input: RouteInput,
+): string {
+	const { classification, contextTokens } = input;
+	const ctxK = `${(contextTokens / 1000).toFixed(1)}k`;
+	const tag = chosen.isFree ? "free" : chosen.tier;
+	const qNote =
+		chosen.quotaPressure !== 1.0 ? `, quota ${chosen.quotaPressure.toFixed(2)}x` : "";
+
+	if (!switchedModel) {
+		if (keptCache && contextTokens >= input.config.cacheKeepContextTokens) {
+			return `d${classification.difficulty} (${classification.kind}), ctx ${ctxK}: kept KV cache on ${chosen.model.id} with effort=${chosen.effort}${qNote}`;
+		}
+		return `d${classification.difficulty} (${classification.kind}), ctx ${ctxK}: stayed on ${chosen.model.id}:${chosen.effort} (${tag}${qNote})`;
+	}
+
+	if (classification.difficulty >= 4) {
+		return `d${classification.difficulty} (${classification.kind}): escalated to ${chosen.model.id}:${chosen.effort} (Q=${chosen.intelligence}, ~${chosen.estimatedLatencySec.toFixed(1)}s${qNote})`;
+	}
+
+	return `d${classification.difficulty} (${classification.kind}), ctx ${ctxK}: routed to ${chosen.model.id}:${chosen.effort} (${tag}, ~${chosen.estimatedLatencySec.toFixed(1)}s${qNote})`;
+}
+
+export function chooseRoute(input: RouteInput): RouteDecision | undefined {
+	const { catalog, classification, contextTokens, config } = input;
+	if (catalog.length === 0) return undefined;
+
+	const minIntelligence = DIFFICULTY_MIN_INTELLIGENCE[classification.difficulty];
+	const requiredWindow = Math.max(8192, Math.ceil(contextTokens * 1.15));
+
+	const contextFitting = catalog.filter((item) => (item.model.contextWindow ?? 0) >= requiredWindow);
+	const pool = contextFitting.length > 0 ? contextFitting : catalog;
+
+	const allCandidates: CandidateEvaluation[] = [];
+	for (const item of pool) {
+		const efforts: readonly EffortLevel[] = item.model.reasoning ? EFFORT_LEVELS : ["low"];
+		for (const effort of efforts) {
+			allCandidates.push(evaluateCandidate(item, effort, input, minIntelligence));
+		}
+	}
+
+	if (allCandidates.length === 0) return undefined;
+
+	const qualified = allCandidates.filter((c) => c.intelligence >= minIntelligence);
+	const eligible =
+		qualified.length > 0
+			? qualified
+			: (() => {
+					const maxQ = Math.max(...allCandidates.map((c) => c.intelligence));
+					return allCandidates.filter((c) => c.intelligence >= maxQ - 2);
+				})();
+
+	eligible.sort((a, b) => a.totalScore - b.totalScore);
+
+	let chosen = eligible[0]!;
+	const bestSameModel = eligible.find((c) => c.isSameModel);
+	const currentItem =
+		input.currentModelKey !== undefined
+			? catalog.find((m) => m.key === input.currentModelKey)
+			: undefined;
+	const currentUnhealthy =
+		currentItem !== undefined &&
+		(currentItem.recentErrorPenalty > 0 ||
+			currentItem.quotaExhausted ||
+			(!currentItem.isFree && currentItem.quotaPressure >= 2.0));
+
+	let keptCache = chosen.isSameModel;
+
+	// Hysteresis & KV-cache protection: do not switch away from a healthy active model
+	// unless the alternative delivers a clear margin over the best same-model effort.
+	if (!chosen.isSameModel && bestSameModel && !currentUnhealthy) {
+		const isLongEasy =
+			classification.difficulty <= 2 && contextTokens >= config.cacheKeepContextTokens;
+		const requiredMargin = isLongEasy ? Math.max(config.switchHysteresis, 0.35) : config.switchHysteresis;
+
+		if (chosen.totalScore >= bestSameModel.totalScore * (1 - requiredMargin)) {
+			chosen = bestSameModel;
+			keptCache = true;
+		}
+	}
+
+	const switchedModel = !chosen.isSameModel;
+	const alternatives = eligible
+		.filter((c) => !(c.modelKey === chosen.modelKey && c.effort === chosen.effort))
+		.slice(0, 3);
+
+	return {
+		chosen,
+		switchedModel,
+		keptCache,
+		classification,
+		contextTokens,
+		reason: buildReason(chosen, switchedModel, keptCache, input),
+		alternatives,
+	};
+}

@@ -1,0 +1,363 @@
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { scanAvailableModels } from "./catalog.ts";
+import { classifyPrompt } from "./classifier.ts";
+import { fetchQuotaSnapshot, formatQuotaReport } from "./quota.ts";
+import { chooseRoute } from "./scorer.ts";
+import {
+	CONFIG_PATH,
+	loadConfig,
+	loadQuotaSnapshot,
+	loadTelemetry,
+	recordTurnTelemetry,
+	saveConfig,
+	saveQuotaSnapshot,
+	saveTelemetry,
+} from "./storage.ts";
+import type {
+	DiscoveredModel,
+	EffortLevel,
+	QuotaSnapshot,
+	RouteDecision,
+	RouterConfig,
+	TelemetryStore,
+} from "./types.ts";
+
+const STATUS_KEY = "smart-router";
+
+function formatDecisionSummary(decision: RouteDecision): string {
+	const { chosen, classification, contextTokens, switchedModel, keptCache } = decision;
+	const cacheTag = !switchedModel && keptCache && contextTokens >= 16_000 ? "keep-cache · " : "";
+	const tierTag = chosen.isFree ? "free" : chosen.tier;
+	return `router: d${classification.difficulty} · ${cacheTag}${chosen.model.id}:${chosen.effort} (${tierTag})`;
+}
+
+function formatModelsTable(catalog: readonly DiscoveredModel[]): string {
+	const sorted = [...catalog].sort((a, b) => {
+		const order = { free: 0, fast: 1, balanced: 2, frontier: 3 };
+		return order[a.profile.tier] - order[b.profile.tier] || b.profile.intelligence.high - a.profile.intelligence.high;
+	});
+
+	const lines = [
+		`Discovered ${sorted.length} models (${sorted.filter((m) => m.isFree).length} free/promo):`,
+		"TIER      | MODEL                                   | Q(L/M/H/XH)     | TPS  | QUOTA | Q-PRES | CTX",
+		"----------+-----------------------------------------+-----------------+------+-------+--------+-----",
+	];
+	for (const m of sorted) {
+		const q = m.profile.intelligence;
+		const qStr = `${q.low}/${q.medium}/${q.high}/${q.xhigh}`.padEnd(15);
+		const ctxK = `${Math.round((m.model.contextWindow ?? 0) / 1000)}k`;
+		const qPres = m.quotaExhausted ? "EXH!  " : `${m.quotaPressure.toFixed(2)}x`.padStart(6);
+		const errMark = m.recentErrorPenalty > 0 ? " !" : "";
+		lines.push(
+			`${m.profile.tier.padEnd(9)} | ${m.key.slice(0, 39).padEnd(39)} | ${qStr} | ${String(Math.round(m.effectiveTps)).padStart(4)} | ${m.profile.quotaWeight.toFixed(2).padStart(5)} | ${qPres} | ${ctxK}${errMark}`,
+		);
+	}
+	return lines.join("\n");
+}
+
+function formatStatusReport(
+	config: RouterConfig,
+	pinned: boolean,
+	catalog: readonly DiscoveredModel[],
+	quota: QuotaSnapshot,
+	lastDecision: RouteDecision | undefined,
+): string {
+	const freeList = catalog.filter((m) => m.isFree).map((m) => m.key);
+	const lines = [
+		`Smart Router: ${config.enabled ? "ON" : "OFF"}${pinned ? " (PINNED for this session)" : ""}`,
+		`Providers: ${config.allowedProviders.join(", ")}`,
+		`Models scanned: ${catalog.length} (${freeList.length} free: ${freeList.join(", ") || "none"})`,
+		`Config: ${CONFIG_PATH}`,
+		"",
+		formatQuotaReport(quota, config.allowedProviders),
+	];
+
+	if (lastDecision) {
+		const { chosen, classification, contextTokens, switchedModel, keptCache, alternatives } = lastDecision;
+		lines.push(
+			"",
+			`Last turn: d${classification.difficulty} (${classification.kind}, out=${classification.outputScale}, ${classification.source} ${classification.classifierMs}ms)`,
+			`Chosen: ${chosen.modelKey}:${chosen.effort} | switched=${switchedModel} | keptCache=${keptCache} | ctx=${contextTokens} tok | re-prefill=${chosen.estimatedPrefillTokens} tok`,
+			`Reason: ${lastDecision.reason}`,
+		);
+		if (alternatives.length > 0) {
+			lines.push(
+				"Alternatives: " +
+					alternatives
+						.map((a) => `${a.model.id}:${a.effort}(Q${a.intelligence},s=${a.totalScore.toFixed(2)})`)
+						.join(" | "),
+			);
+		}
+	}
+	return lines.join("\n");
+}
+
+export default function smartRouter(pi: ExtensionAPI): void {
+	let config: RouterConfig = loadConfig();
+	let telemetry: TelemetryStore = loadTelemetry();
+	let quota: QuotaSnapshot = loadQuotaSnapshot();
+	let quotaRefreshInFlight: Promise<void> | undefined;
+	let catalog: DiscoveredModel[] = [];
+	let lastScanAt = 0;
+	let lastDecision: RouteDecision | undefined;
+	let turnStartedAt: number | undefined;
+	let turnModelKey: string | undefined;
+	const pinnedSessions = new Set<string>();
+
+	const triggerQuotaRefresh = (force = false): Promise<void> => {
+		const stale = Date.now() - quota.updatedAt >= config.quotaRefreshIntervalMs;
+		if (!force && !stale) return Promise.resolve();
+		if (quotaRefreshInFlight) return quotaRefreshInFlight;
+
+		quotaRefreshInFlight = fetchQuotaSnapshot()
+			.then((next) => {
+				if (next && Object.keys(next.providers).length > 0) {
+					quota = next;
+					saveQuotaSnapshot(quota);
+					// Force catalog rebuild on next turn so updated 5h/7d pressures apply immediately.
+					lastScanAt = 0;
+				}
+			})
+			.finally(() => {
+				quotaRefreshInFlight = undefined;
+			});
+
+		return quotaRefreshInFlight;
+	};
+
+	const refreshCatalog = (ctx: ExtensionContext, force = false): DiscoveredModel[] => {
+		const now = Date.now();
+		if (!force && catalog.length > 0 && now - lastScanAt < config.scanIntervalMs) {
+			return catalog;
+		}
+		config = loadConfig();
+		telemetry = loadTelemetry();
+		catalog = scanAvailableModels(ctx.modelRegistry.getAvailable(), config, telemetry, quota, now);
+		lastScanAt = now;
+		return catalog;
+	};
+
+	const updateStatus = (ctx: ExtensionContext, text?: string): void => {
+		if (!ctx.hasUI) return;
+		if (!config.enabled) {
+			ctx.ui.setStatus(STATUS_KEY, "router: off");
+			return;
+		}
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (pinnedSessions.has(sessionId)) {
+			ctx.ui.setStatus(STATUS_KEY, "router: pinned");
+			return;
+		}
+		ctx.ui.setStatus(STATUS_KEY, text ?? (lastDecision ? formatDecisionSummary(lastDecision) : "router: ready"));
+	};
+
+	pi.on("session_start", async (_event, ctx) => {
+		if ((ctx.mode as string) === "subagent") return;
+		refreshCatalog(ctx, true);
+		// Non-blocking background refresh of 5h/7d quotas.
+		void triggerQuotaRefresh(true);
+		updateStatus(ctx);
+	});
+
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (event.reason !== "prompt") return;
+		if ((ctx.mode as string) === "subagent") return;
+		if (!config.enabled) return;
+
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (pinnedSessions.has(sessionId)) {
+			updateStatus(ctx);
+			return;
+		}
+
+		// Kick off background quota refresh if stale (never blocks the turn).
+		void triggerQuotaRefresh(false);
+
+		const models = refreshCatalog(ctx);
+		if (models.length === 0) return;
+
+		const classification = await classifyPrompt(
+			event.prompt,
+			Boolean(event.images && event.images.length > 0),
+			models,
+			config,
+			ctx,
+		);
+
+		const currentModelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+		const rawEffort = pi.getThinkingLevel();
+		const currentEffort: EffortLevel | undefined =
+			rawEffort === "low" || rawEffort === "medium" || rawEffort === "high" || rawEffort === "xhigh"
+				? rawEffort
+				: undefined;
+
+		const contextTokens = ctx.getContextUsage()?.tokens ?? 0;
+
+		const decision = chooseRoute({
+			catalog: models,
+			classification,
+			currentModelKey,
+			currentEffort,
+			contextTokens,
+			config,
+		});
+
+		if (!decision) return;
+		lastDecision = decision;
+
+		if (decision.switchedModel) {
+			const ok = await pi.setModel(decision.chosen.model);
+			if (!ok) {
+				updateStatus(ctx, `router: switch failed -> stayed on ${ctx.model?.id ?? "current"}`);
+				return;
+			}
+		}
+
+		if (decision.chosen.model.reasoning) {
+			pi.setThinkingLevel(decision.chosen.effort);
+		}
+
+		updateStatus(ctx, formatDecisionSummary(decision));
+	});
+
+	pi.on("turn_start", async (_event, ctx) => {
+		if ((ctx.mode as string) === "subagent") return;
+		turnStartedAt = Date.now();
+		turnModelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+	});
+
+	pi.on("turn_end", async (event, ctx) => {
+		if ((ctx.mode as string) === "subagent") return;
+		const msg = event.message;
+		if (msg.role !== "assistant") return;
+
+		const assistant = msg as AssistantMessage;
+		const key =
+			turnModelKey ??
+			(assistant.provider && assistant.model ? `${assistant.provider}/${assistant.model}` : undefined);
+		if (!key) return;
+
+		if (assistant.stopReason === "error") {
+			recordTurnTelemetry(telemetry, key, { isError: true });
+			saveTelemetry(telemetry);
+			lastScanAt = 0;
+			// Refresh quota immediately in case the error was a 5h/7d limit hit.
+			void triggerQuotaRefresh(true);
+			return;
+		}
+
+		const elapsedMs = turnStartedAt ? Date.now() - turnStartedAt : 0;
+		const outputTokens = assistant.usage?.output ?? 0;
+		if (outputTokens >= 25 && elapsedMs > 300) {
+			const tps = outputTokens / (elapsedMs / 1000);
+			recordTurnTelemetry(telemetry, key, { tps });
+			saveTelemetry(telemetry);
+		}
+		turnStartedAt = undefined;
+	});
+
+	pi.registerCommand("router", {
+		description: "Smart model router: /router [status|quota|on|off|pin|unpin|scan|models|dryrun <prompt>]",
+		handler: async (args, ctx) => {
+			const trimmed = args.trim();
+			const [sub = "status", ...rest] = trimmed.split(/\s+/);
+			const cmd = sub.toLowerCase();
+			const sessionId = ctx.sessionManager.getSessionId();
+
+			if (cmd === "on") {
+				config.enabled = true;
+				saveConfig(config);
+				updateStatus(ctx);
+				ctx.ui.notify("Smart router enabled.", "info");
+				return;
+			}
+
+			if (cmd === "off") {
+				config.enabled = false;
+				saveConfig(config);
+				updateStatus(ctx);
+				ctx.ui.notify("Smart router disabled.", "info");
+				return;
+			}
+
+			if (cmd === "pin") {
+				pinnedSessions.add(sessionId);
+				updateStatus(ctx);
+				ctx.ui.notify(
+					`Pinned session to ${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "current model"}.`,
+					"info",
+				);
+				return;
+			}
+
+			if (cmd === "unpin") {
+				pinnedSessions.delete(sessionId);
+				updateStatus(ctx);
+				ctx.ui.notify("Unpinned session; automatic routing resumed.", "info");
+				return;
+			}
+
+			if (cmd === "quota") {
+				await triggerQuotaRefresh(true);
+				refreshCatalog(ctx, true);
+				ctx.ui.notify(formatQuotaReport(quota, config.allowedProviders), "info");
+				return;
+			}
+
+			if (cmd === "scan") {
+				await triggerQuotaRefresh(true);
+				const scanned = refreshCatalog(ctx, true);
+				const freeKeys = scanned.filter((m) => m.isFree).map((m) => m.key);
+				ctx.ui.notify(
+					`Scanned ${scanned.length} models across ${config.allowedProviders.length} providers. Free/promo (${freeKeys.length}): ${freeKeys.join(", ") || "none"}`,
+					"info",
+				);
+				return;
+			}
+
+			if (cmd === "models") {
+				const scanned = refreshCatalog(ctx);
+				ctx.ui.notify(formatModelsTable(scanned), "info");
+				return;
+			}
+
+			if (cmd === "dryrun") {
+				const sample = rest.join(" ").trim();
+				if (!sample) {
+					ctx.ui.notify("Usage: /router dryrun <prompt>", "warning");
+					return;
+				}
+				const scanned = refreshCatalog(ctx);
+				const classification = await classifyPrompt(sample, false, scanned, config, ctx);
+				const currentModelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+				const decision = chooseRoute({
+					catalog: scanned,
+					classification,
+					currentModelKey,
+					contextTokens: ctx.getContextUsage()?.tokens ?? 0,
+					config,
+				});
+				if (!decision) {
+					ctx.ui.notify("No eligible models found.", "warning");
+					return;
+				}
+				ctx.ui.notify(
+					[
+						`Dry run (${classification.source}, ${classification.classifierMs}ms):`,
+						decision.reason,
+						`re-prefill: ${decision.chosen.estimatedPrefillTokens} tok | est thinking: ${decision.chosen.estimatedThinkingTokens} tok | est latency: ${decision.chosen.estimatedLatencySec.toFixed(1)}s`,
+					].join("\n"),
+					"info",
+				);
+				return;
+			}
+
+			const scanned = refreshCatalog(ctx);
+			ctx.ui.notify(
+				formatStatusReport(config, pinnedSessions.has(sessionId), scanned, quota, lastDecision),
+				"info",
+			);
+		},
+	});
+}

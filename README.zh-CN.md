@@ -1,0 +1,165 @@
+# omp-smart-router
+
+[English](README.md) · 中文
+
+一个面向 [omp (oh-my-pi)](https://github.com/can1357/oh-my-pi) 的**省钱、感知 KV Cache 成本与 5 小时/周额度的自动 `(模型, 思考深度)` 路由器**。
+
+适合长期在单个命令行会话里做科研或开发的同学：在固定的订阅套餐下，把每一分钱和每一格配额榨干——简单问题自动分流到免费/高吞吐快模型，长上下文里优先保 KV Cache 避免反复重算 prefill，困难研究问题自动升档到旗舰推理模型，并根据**实时 5 小时和 7 天额度**动态调度。
+
+---
+
+## 省钱核心思路：四家订阅组合（The 4-Plan Stack）
+
+与其按量付费烧高昂的 API 账单，或者把昂贵的旗舰周额度浪费在“查个 bash 命令”上，这套路由器的设计围绕**四家高性价比订阅套餐**在同一个 `omp` 命令行里协同工作：
+
+| `omp` 中的 Provider | 对应订阅方案 | 实时额度可见性 | 在路由器中的定位 |
+| :--- | :--- | :--- | :--- |
+| **`anthropic`** | Claude Pro / Max（OAuth） | **可见（5h + 7d）** | 复杂推理、代码重构、深度 Debug 主力；周额度偏紧时自动保护。 |
+| **`openai-codex`** | ChatGPT Plus / Pro（OAuth） | **可见（5h + 7d）** | 强力编程与数学推导主力；结合实时 5h/7d 进度与 Anthropic 自动负载均衡。 |
+| **`antigravity-cli`** | **Google Gemini AI Pro（$8.99/月）** | Google 不开放额度接口（默认中性 `1.00x` + 限流自动退避） | 极高性价比档位，覆盖高速与旗舰 Gemini / Antigravity 模型。 |
+| **`opencode-go`** | OpenCode Go + **限时免费 / 预览模型** | **可见（5h + 7d + 月度）** | 用 `$0` / 限时免费模型（如 `*-free`、`*-contributor`、新发布的免费预览模型）吃掉简单问答与分类器开销，并在周额度快重置前优先用完临期盈余。 |
+
+> 不强制要求四家全买——路由器只会动态扫描你当前 `omp` 里实际登录/配置好的 provider，也可以在 `~/.omp/agent/smart-router.json` 里自由增删 `allowedProviders`。
+
+---
+
+## 核心设计
+
+### 1. 二维 `(model, thinking_effort)` 联合决策
+同一个模型在 `low / medium / high / xhigh` 思考深度下，智力分、延迟和隐藏思考 token 消耗完全不同。路由器把每个 `(model, effort)` 视为独立候选点：
+
+1. **极低开销难度评估（`before_agent_start`）**：
+   - 极短应答（`ok`、`继续`、`谢谢`、`测一下` 等）走 **0-token 规则直通**。
+   - 其它问题优先调用最快的免费模型，强制 `disableReasoning: true`、`maxTokens: 64`，且**只发送截断后的当前 prompt 片段（绝不发送历史对话）**，给出 `d1~d5` 难度和预期输出规模；超时自动回退启发式，绝不卡顿主对话。
+2. **智力门槛过滤**：只保留满足本轮 `d1~d5` 最低智力分要求的 `(model, effort)` 候选。
+3. **统一成本函数最小化**：综合权衡：
+   - **跨模型冷切换重 Prefill 代价**（token 成本 + prefill 延迟）
+   - **可见输出 + 隐藏思考 token 开销**
+   - **预期端到端耗时**（融合你本机/网关真实测出来的在线 EMA `tok/s`）
+   - **配额稀缺度 × 实时 5h/7d 额度压力**
+
+### 2. 切换模型时主动减少 Token 消耗（KV Cache 保护）
+在长对话里贸然跨模型切换，会直接打废上一个 provider 的 prompt KV cache，导致整段历史上下文全部重新 prefill：
+- **短上下文 + 简单题**：重 prefill 代价极小 → 直接切到**免费高吞吐模型 + `low`**，省下主力配额。
+- **长上下文（`>= 16k` tokens）+ 简单题**：重 prefill 反而更费 token、更慢 → **留在当前模型（保住 KV cache，`re-prefill = 0`）**，仅把思考深度降为 `low`。
+- **高难度科研/推导题（`d4~d5`）**：立刻升档到旗舰模型的 `high / xhigh`。
+- **防抖滞后（Switch Hysteresis）**：当前模型健康且达标时，避免因微小分差来回横跳反复清空缓存。
+
+### 3. 动态扫描限时免费 / 新发布模型
+各家经常会放出几周到几个月的限时免费/预览模型（例如 `*-free`、`*-contributor`、Meta 等新模型限时免费窗口）：
+- 后台每 10 分钟（或手动 `/router scan`）自动扫描 `ctx.modelRegistry.getAvailable()`。
+- 自动过滤 `embedding` 等非对话模型。
+- 自动将 `$0` 或限时免费模型纳入零成本池；等免费窗口结束或下线后自动摘除、平滑回退。
+
+### 4. 实时 5 小时 & 7 天额度感知（本机与远程机器通用）
+后台异步刷新配额快照（0ms 阻塞对话）：
+- **本机与远程机器都可用**：自动识别 `~/.omp/agent/models.yml`（同时兼容 YAML 和 JSON）中的 `omp` `auth-gateway`（`transport: pi-native`），直接请求 `GET /v1/usage`；无网关时自动回退到本地 `omp usage --json --no-extensions`。
+- **耗尽自动绕开（`>= 96%`）**：5h 或 7d 窗口快见底时立刻把流量切走，重置时间一到自动恢复。
+- **5h 防突刺 + 7d 节奏控制**：烧得比时间进度明显快或剩余不足 35% 时平滑抬高惩罚系数，保护周额度。
+- **临期盈余优先用**：如果某家 7d 额度快重置了但还剩很多没用完，自动给予折让系数（`0.62x~0.85x`），避免浪费过期。
+- **Google（`antigravity-cli`）**：虽然看不到额度（保持中性 `1.00x`），但一旦触发限流或连续报错，`turn_end` 钩子会自动施压降权 10 分钟。
+
+---
+
+## 安装方式
+
+### 方式一：作为 OMP Plugin 安装（推荐，多机最省心）
+
+```bash
+omp plugin marketplace add binkma-v/omp-smart-router
+omp plugin install omp-smart-router@binkma-v
+```
+
+后续更新：
+```bash
+omp plugin marketplace update binkma-v
+omp plugin upgrade omp-smart-router@binkma-v
+```
+
+### 方式二：直接放进 `~/.omp/agent/extensions/`
+
+```bash
+git clone https://github.com/binkma-v/omp-smart-router.git ~/.omp/agent/extensions/smart-router
+```
+
+OMP 启动时会自动发现并常驻加载该目录，执行 `omp update` 升级 OMP 本体不会丢失扩展。
+
+### 方式三：临时试用（不安装）
+
+```bash
+git clone https://github.com/binkma-v/omp-smart-router.git
+omp -e ./omp-smart-router/src/index.ts
+```
+
+---
+
+## 命令速查
+
+在 `omp` 命令行内使用：
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `/router` 或 `/router status` | 查看开关状态、扫描到的免费模型、4 家实时 5h/7d 额度及上一轮路由决策 |
+| `/router quota` | 强制刷新并查看 5h / 7d / 月度用量、重置倒计时和压力乘数 |
+| `/router models` | 列出所有可用模型的 `Q(L/M/H/XH)`、实测 EMA `TPS`、配额权重和 `Q-PRES` |
+| `/router dryrun <问题>` | 按当前上下文长度模拟路由决策（不实际发请求） |
+| `/router scan` | 立刻重扫可用模型、限时免费模型与额度 |
+| `/router pin` / `/router unpin` | 锁定/解锁当前会话的模型 |
+| `/router on` / `/router off` | 全局开启/关闭自动路由 |
+
+---
+
+## 自定义配置
+
+可选配置文件位于 `~/.omp/agent/smart-router.json`（执行 `/router on|off` 时会自动生成，也可手动创建微调权重或覆写某个模型的分数）：
+
+```json
+{
+  "enabled": true,
+  "allowedProviders": ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"],
+  "cacheKeepContextTokens": 16000,
+  "switchHysteresis": 0.14,
+  "weights": {
+    "latency": 1.0,
+    "prefillToken": 1.4,
+    "outputToken": 0.9,
+    "quota": 1.1
+  },
+  "modelOverrides": {
+    "antigravity-cli/gemini-4-neon": {
+      "quotaWeight": 0.9
+    }
+  }
+}
+```
+
+本地运行缓存文件（权限 `0600`）：
+- `~/.omp/agent/smart-router-telemetry.json` — 在线实测 `tok/s` 与报错退避记录
+- `~/.omp/agent/smart-router-quota.json` — 5h/7d 额度缓存快照
+
+---
+
+## 代码结构与测试
+
+```text
+src/
+├── index.ts       # OMP 生命周期钩子与 /router 命令
+├── catalog.ts     # 动态模型扫描、限时免费识别与二维 (model, effort) 能力先验
+├── classifier.ts  # 0-token 启发式直通 + disableReasoning 极低开销分类器
+├── quota.ts       # auth-gateway /v1/usage 与 omp usage 抓取 + 5h/7d 节奏模型
+├── scorer.ts      # 纯函数二维决策与 KV Cache 重 prefill 成本引擎
+├── storage.ts     # 配置、遥测与配额快照的原子持久化
+└── types.ts       # 公共类型与常量定义
+tests/
+└── scorer.test.ts # 单元测试（动态扫描、KV Cache 保护、难题升档、5h/7d 额度、网关解析）
+```
+
+运行测试（直接复用 OMP 内置的 Bun）：
+
+```bash
+BUN_BE_BUN=1 omp test
+```
+
+## License
+
+MIT — 详见 [LICENSE](LICENSE)。

@@ -1,0 +1,151 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { QuotaSnapshot, RouterConfig, TelemetryEntry, TelemetryStore } from "./types.ts";
+
+const AGENT_DIR = path.join(os.homedir(), ".omp", "agent");
+export const CONFIG_PATH = path.join(AGENT_DIR, "smart-router.json");
+export const TELEMETRY_PATH = path.join(AGENT_DIR, "smart-router-telemetry.json");
+export const QUOTA_PATH = path.join(AGENT_DIR, "smart-router-quota.json");
+
+export const DEFAULT_CONFIG: RouterConfig = {
+	enabled: true,
+	allowedProviders: ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"],
+	scanIntervalMs: 10 * 60 * 1000, // rescan available & promotional free models every 10 min
+	quotaRefreshIntervalMs: 3 * 60 * 1000, // refresh 5h/7d usage windows every 3 min in background
+	classifierTimeoutMs: 2500,
+	classifierModels: [
+		"opencode-go/muse-ember-1.1-free",
+		"opencode-go/beam-contributor",
+		"opencode-go/iceman-contributor-free",
+		"antigravity-cli/gemini-3.8-flash",
+		"anthropic/claude-haiku-4-5",
+	],
+	weights: {
+		latency: 1.0,
+		prefillToken: 1.4, // penalize cold cross-model re-prefill
+		outputToken: 0.9, // account for output + hidden thinking tokens
+		quota: 1.1, // steer easy/short turns toward free & high-quota models
+	},
+	switchHysteresis: 0.14,
+	cacheKeepContextTokens: 16_000,
+	modelOverrides: {},
+};
+
+function readJsonSafe<T>(filePath: string): Partial<T> | undefined {
+	try {
+		if (!fs.existsSync(filePath)) return undefined;
+		return JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<T>;
+	} catch {
+		return undefined;
+	}
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+	try {
+		fs.mkdirSync(path.dirname(filePath), { recursive: true });
+		const tmp = `${filePath}.${process.pid}.tmp`;
+		fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+		fs.renameSync(tmp, filePath);
+	} catch {
+		// Never break a user turn due to persistence errors.
+	}
+}
+
+export function loadConfig(): RouterConfig {
+	const raw = readJsonSafe<RouterConfig>(CONFIG_PATH);
+	if (!raw) return structuredClone(DEFAULT_CONFIG);
+	return {
+		...DEFAULT_CONFIG,
+		...raw,
+		allowedProviders: Array.isArray(raw.allowedProviders)
+			? raw.allowedProviders
+			: DEFAULT_CONFIG.allowedProviders,
+		classifierModels: Array.isArray(raw.classifierModels)
+			? raw.classifierModels
+			: DEFAULT_CONFIG.classifierModels,
+		weights: {
+			...DEFAULT_CONFIG.weights,
+			...(raw.weights ?? {}),
+		},
+		modelOverrides: {
+			...DEFAULT_CONFIG.modelOverrides,
+			...(raw.modelOverrides ?? {}),
+		},
+	};
+}
+
+export function saveConfig(config: RouterConfig): void {
+	writeJsonAtomic(CONFIG_PATH, config);
+}
+
+export function loadTelemetry(): TelemetryStore {
+	const raw = readJsonSafe<TelemetryStore>(TELEMETRY_PATH);
+	return raw && typeof raw === "object" ? (raw as TelemetryStore) : {};
+}
+
+export function saveTelemetry(store: TelemetryStore): void {
+	writeJsonAtomic(TELEMETRY_PATH, store);
+}
+
+export function loadQuotaSnapshot(): QuotaSnapshot {
+	const raw = readJsonSafe<QuotaSnapshot>(QUOTA_PATH);
+	if (raw && typeof raw.updatedAt === "number" && raw.providers && typeof raw.providers === "object") {
+		return raw as QuotaSnapshot;
+	}
+	return { updatedAt: 0, providers: {} };
+}
+
+export function saveQuotaSnapshot(snapshot: QuotaSnapshot): void {
+	writeJsonAtomic(QUOTA_PATH, snapshot);
+}
+
+const EMA_ALPHA = 0.25;
+
+export function recordTurnTelemetry(
+	store: TelemetryStore,
+	modelKey: string,
+	obs: { tps?: number; ttftMs?: number; isError?: boolean },
+): TelemetryEntry {
+	const now = Date.now();
+	const prev = store[modelKey];
+
+	if (obs.isError) {
+		const next: TelemetryEntry = {
+			emaTps: prev?.emaTps ?? 60,
+			emaTtftMs: prev?.emaTtftMs ?? 1500,
+			samples: prev?.samples ?? 0,
+			consecutiveErrors: (prev?.consecutiveErrors ?? 0) + 1,
+			lastErrorAt: now,
+			lastUsedAt: now,
+		};
+		store[modelKey] = next;
+		return next;
+	}
+
+	const validTps = obs.tps && Number.isFinite(obs.tps) && obs.tps > 2 && obs.tps < 1000 ? obs.tps : undefined;
+	const validTtft =
+		obs.ttftMs && Number.isFinite(obs.ttftMs) && obs.ttftMs > 50 && obs.ttftMs < 60_000
+			? obs.ttftMs
+			: undefined;
+
+	const next: TelemetryEntry = {
+		emaTps:
+			validTps !== undefined
+				? prev && prev.samples > 0
+					? prev.emaTps * (1 - EMA_ALPHA) + validTps * EMA_ALPHA
+					: validTps
+				: (prev?.emaTps ?? 60),
+		emaTtftMs:
+			validTtft !== undefined
+				? prev && prev.samples > 0
+					? prev.emaTtftMs * (1 - EMA_ALPHA) + validTtft * EMA_ALPHA
+					: validTtft
+				: (prev?.emaTtftMs ?? 1200),
+		samples: (prev?.samples ?? 0) + 1,
+		consecutiveErrors: 0,
+		lastUsedAt: now,
+	};
+	store[modelKey] = next;
+	return next;
+}

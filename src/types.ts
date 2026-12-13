@@ -1,0 +1,177 @@
+import type { Api, Model } from "@oh-my-pi/pi-ai";
+
+export type EffortLevel = "low" | "medium" | "high" | "xhigh";
+export type Difficulty = 1 | 2 | 3 | 4 | 5;
+export type TaskKind = "qa" | "code" | "research" | "debug" | "refactor";
+export type OutputScale = "s" | "m" | "l";
+export type ModelTier = "free" | "fast" | "balanced" | "frontier";
+
+export const EFFORT_LEVELS: readonly EffortLevel[] = ["low", "medium", "high", "xhigh"];
+
+/** Multiplier for hidden reasoning tokens relative to visible output tokens. */
+export const THINKING_TOKEN_RATIO: Record<EffortLevel, number> = {
+	low: 0.35,
+	medium: 1.1,
+	high: 2.4,
+	xhigh: 4.2,
+};
+
+export const OUTPUT_SCALE_TOKENS: Record<OutputScale, number> = {
+	s: 220,
+	m: 750,
+	l: 2200,
+};
+
+/** Minimum effective intelligence score required for each difficulty tier. */
+export const DIFFICULTY_MIN_INTELLIGENCE: Record<Difficulty, number> = {
+	1: 42,
+	2: 56,
+	3: 70,
+	4: 82,
+	5: 90,
+};
+
+export interface Classification {
+	difficulty: Difficulty;
+	kind: TaskKind;
+	outputScale: OutputScale;
+	expectedOutputTokens: number;
+	classifierMs: number;
+	source: "heuristic" | "llm";
+	classifierModel?: string;
+}
+
+export interface ModelProfile {
+	/** Effective intelligence score (0-100) for each thinking effort level. */
+	intelligence: Record<EffortLevel, number>;
+	/** Prior output throughput in tokens/sec before live EMA calibration. */
+	baseTps: number;
+	/** Prior time-to-first-token in ms before live EMA calibration. */
+	baseTtftMs: number;
+	/** Prior prefill throughput in tokens/sec (used to estimate re-prefill latency). */
+	prefillTps: number;
+	/** Relative quota scarcity penalty (0 = free/unlimited, 1 = normal, >1 = scarce flagship). */
+	quotaWeight: number;
+	tier: ModelTier;
+}
+
+export interface QuotaWindowSnapshot {
+	id: string; // e.g. "5h", "7d", "monthly"
+	usedFraction: number; // 0..1
+	durationMs: number;
+	resetsAt?: number;
+	status?: string;
+}
+
+export interface ProviderQuotaState {
+	provider: string;
+	fetchedAt: number;
+	windows: QuotaWindowSnapshot[];
+	/**
+	 * Dynamic multiplier applied to `quotaWeight`:
+	 * - < 1.0: expiring surplus (use-it-or-lose-it before reset)
+	 * - = 1.0: healthy or unknown (e.g. Google / antigravity-cli)
+	 * - > 1.0: elevated 5h or 7d burn-rate pressure
+	 */
+	pressureMultiplier: number;
+	/** True when a 5h or 7d window is effectively exhausted (>= 96% used). */
+	exhausted: boolean;
+	summary: string;
+}
+
+export interface QuotaSnapshot {
+	updatedAt: number;
+	providers: Record<string, ProviderQuotaState>;
+}
+
+export interface DiscoveredModel {
+	key: string; // `${provider}/${id}`
+	model: Model<Api>;
+	isFree: boolean;
+	profile: ModelProfile;
+	effectiveTps: number;
+	effectiveTtftMs: number;
+	recentErrorPenalty: number;
+	quotaPressure: number;
+	quotaExhausted: boolean;
+}
+
+export interface TelemetryEntry {
+	emaTps: number;
+	emaTtftMs: number;
+	samples: number;
+	consecutiveErrors: number;
+	lastErrorAt?: number;
+	lastUsedAt: number;
+}
+
+export type TelemetryStore = Record<string, TelemetryEntry>;
+
+export interface ModelOverride {
+	intelligence?: Partial<Record<EffortLevel, number>>;
+	baseTps?: number;
+	quotaWeight?: number;
+	disabled?: boolean;
+}
+
+export interface RouterConfig {
+	enabled: boolean;
+	/** Providers eligible for routing (default: your 4 annual-plan providers). */
+	allowedProviders: string[];
+	/** Re-scan interval for dynamic model & free-tier discovery (ms). */
+	scanIntervalMs: number;
+	/** Background refresh interval for 5h/7d provider quota snapshots (ms). */
+	quotaRefreshIntervalMs: number;
+	/** Timeout for fast difficulty classifier call (ms). */
+	classifierTimeoutMs: number;
+	/** Prefer these models (in order) for the lightweight classifier call. */
+	classifierModels: string[];
+	/**
+	 * Objective weights balancing speed, token/prefill cost, and quota preservation.
+	 * Higher `prefillWeight` makes the router stickier on long contexts to protect KV cache.
+	 */
+	weights: {
+		latency: number;
+		prefillToken: number;
+		outputToken: number;
+		quota: number;
+	};
+	/**
+	 * Minimum relative improvement (0-1) required before switching away from the current model
+	 * when the current model already satisfies the difficulty intelligence floor.
+	 */
+	switchHysteresis: number;
+	/**
+	 * Context token ceiling above which easy turns (d <= 2) strongly prefer keeping the
+	 * current model and downgrading thinking effort instead of paying a cold re-prefill.
+	 */
+	cacheKeepContextTokens: number;
+	/** Per-model manual overrides keyed by `${provider}/${id}`. */
+	modelOverrides: Record<string, ModelOverride>;
+}
+
+export interface CandidateEvaluation {
+	modelKey: string;
+	model: Model<Api>;
+	effort: EffortLevel;
+	tier: ModelTier;
+	isFree: boolean;
+	isSameModel: boolean;
+	intelligence: number;
+	estimatedPrefillTokens: number;
+	estimatedThinkingTokens: number;
+	estimatedLatencySec: number;
+	estimatedTokenCost: number;
+	quotaPressure: number;
+	totalScore: number; // lower is better
+}
+
+export interface RouteDecision {
+	chosen: CandidateEvaluation;
+	switchedModel: boolean;
+	keptCache: boolean;
+	classification: Classification;
+	contextTokens: number;
+	reason: string;
+	alternatives: CandidateEvaluation[];
+}
