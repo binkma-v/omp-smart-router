@@ -40,12 +40,12 @@ function formatModelsTable(catalog: readonly DiscoveredModel[]): string {
 
 	const lines = [
 		`Discovered ${sorted.length} models (${sorted.filter((m) => m.isFree).length} free/promo):`,
-		"TIER      | MODEL                                   | Q(L/M/H/XH)     | TPS  | QUOTA | Q-PRES | CTX",
-		"----------+-----------------------------------------+-----------------+------+-------+--------+-----",
+		"TIER      | MODEL                                   | Q(L/M/H/XH/MAX)   | TPS  | QUOTA | Q-PRES | CTX",
+		"----------+-----------------------------------------+-------------------+------+-------+--------+-----",
 	];
 	for (const m of sorted) {
 		const q = m.profile.intelligence;
-		const qStr = `${q.low}/${q.medium}/${q.high}/${q.xhigh}`.padEnd(15);
+		const qStr = `${q.low}/${q.medium}/${q.high}/${q.xhigh}/${q.max}`.padEnd(17);
 		const ctxK = `${Math.round((m.model.contextWindow ?? 0) / 1000)}k`;
 		const qPres = m.quotaExhausted ? "EXH!  " : `${m.quotaPressure.toFixed(2)}x`.padStart(6);
 		const errMark = m.recentErrorPenalty > 0 ? " !" : "";
@@ -188,9 +188,14 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		const currentModelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
 		const rawEffort = pi.getThinkingLevel();
 		const currentEffort: EffortLevel | undefined =
-			rawEffort === "low" || rawEffort === "medium" || rawEffort === "high" || rawEffort === "xhigh"
+			rawEffort === "low" ||
+			rawEffort === "medium" ||
+			rawEffort === "high" ||
+			rawEffort === "xhigh" ||
+			rawEffort === "max"
 				? rawEffort
 				: undefined;
+
 
 		const contextTokens = ctx.getContextUsage()?.tokens ?? 0;
 

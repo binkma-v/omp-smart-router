@@ -48,8 +48,17 @@ function evaluateCandidate(
 	const totalGeneratedTokens = classification.expectedOutputTokens + estimatedThinkingTokens;
 	const outputCostUsd = (totalGeneratedTokens / 1_000_000) * outputPricePerM;
 
+	// Free models intentionally run at max effort; avoid penalizing them into losing to paid models on easy turns.
+	const latencyThinkingTokens = item.isFree
+		? Math.min(
+				estimatedThinkingTokens,
+				Math.round(classification.expectedOutputTokens * THINKING_TOKEN_RATIO.low),
+			)
+		: estimatedThinkingTokens;
 	const estimatedLatencySec =
-		item.effectiveTtftMs / 1000 + prefillLatencySec + totalGeneratedTokens / Math.max(10, item.effectiveTps);
+		item.effectiveTtftMs / 1000 +
+		prefillLatencySec +
+		(classification.expectedOutputTokens + latencyThinkingTokens) / Math.max(10, item.effectiveTps);
 
 	// 3. Normalized cost components so latency, prefill waste, output tokens, and 5h/7d quota are comparable.
 	const prefillPenalty =
@@ -76,6 +85,10 @@ function evaluateCandidate(
 	// Small tie-breaker rewarding extra intelligence headroom when cost/speed are otherwise tied.
 	const headroomBonus = Math.min(8, Math.max(0, intelligence - minIntelligence)) * 0.015;
 
+	// Cold-start exploration nudge on short sessions so newly discovered free models get real TPS samples.
+	const freeExploreBonus =
+		item.isFree && item.telemetrySamples === 0 && contextTokens < 4_000 ? 0.06 : 0;
+
 	const totalScore =
 		latencyTerm +
 		prefillTerm +
@@ -83,7 +96,8 @@ function evaluateCandidate(
 		quotaTerm +
 		item.recentErrorPenalty +
 		exhaustedPenalty -
-		headroomBonus;
+		headroomBonus -
+		freeExploreBonus;
 
 	return {
 		modelKey: item.key,
@@ -140,16 +154,28 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 
 	const allCandidates: CandidateEvaluation[] = [];
 	for (const item of pool) {
-		const efforts: readonly EffortLevel[] = !item.model.reasoning
-			? ["low"]
-			: item.isFree
-				? [config.freeModelEffort]
-				: EFFORT_LEVELS;
+		let efforts: readonly EffortLevel[];
+		if (!item.model.reasoning) {
+			efforts = ["low"];
+		} else if (item.isFree) {
+			// Clamp target freeModelEffort to the highest effort this model actually supports.
+			const targetIdx = EFFORT_LEVELS.indexOf(config.freeModelEffort);
+			const bestFreeEffort =
+				[...item.supportedEfforts]
+					.reverse()
+					.find((e) => EFFORT_LEVELS.indexOf(e) <= targetIdx) ??
+				item.supportedEfforts[item.supportedEfforts.length - 1] ??
+				"xhigh";
+			efforts = [bestFreeEffort];
+		} else {
+			efforts = item.supportedEfforts;
+		}
 
 		for (const effort of efforts) {
 			allCandidates.push(evaluateCandidate(item, effort, input, minIntelligence));
 		}
 	}
+
 
 	if (allCandidates.length === 0) return undefined;
 

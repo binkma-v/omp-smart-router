@@ -25,11 +25,12 @@ export const DEFAULT_CONFIG: RouterConfig = {
 		latency: 1.0,
 		prefillToken: 1.4, // penalize cold cross-model re-prefill
 		outputToken: 0.9, // account for output + hidden thinking tokens
-		quota: 1.1, // steer easy/short turns toward free & high-quota models
+		quota: 0.75, // preserve paid quotas without starving your paid plans when headroom is healthy
 	},
+
 	switchHysteresis: 0.14,
 	cacheKeepContextTokens: 16_000,
-	freeModelEffort: "xhigh",
+	freeModelEffort: "max",
 	modelOverrides: {},
 
 };

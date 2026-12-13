@@ -1,12 +1,13 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { computeProviderQuotaState } from "./quota.ts";
-import type {
-	DiscoveredModel,
-	EffortLevel,
-	ModelProfile,
-	QuotaSnapshot,
-	RouterConfig,
-	TelemetryStore,
+import {
+	type DiscoveredModel,
+	EFFORT_LEVELS,
+	type EffortLevel,
+	type ModelProfile,
+	type QuotaSnapshot,
+	type RouterConfig,
+	type TelemetryStore,
 } from "./types.ts";
 
 interface ProfileRule {
@@ -15,7 +16,7 @@ interface ProfileRule {
 }
 
 const NON_CHAT_PATTERN = /embed|whisper|tts|dall-e|imagen|moderation|rerank|audio-only/i;
-const FREE_NAME_PATTERN = /(^|[-_/])(free|contributor)($|[-_/])/i;
+const FREE_NAME_PATTERN = /(^|[-_/])free($|[-_/])/i;
 const ERROR_BACKOFF_WINDOW_MS = 10 * 60 * 1000;
 
 /**
@@ -27,7 +28,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /claude-(mythos|fable)-5/i,
 		profile: {
-			intelligence: { low: 82, medium: 88, high: 94, xhigh: 98 },
+			intelligence: { low: 82, medium: 88, high: 94, xhigh: 98, max: 99 },
 			baseTps: 45,
 			baseTtftMs: 1800,
 			prefillTps: 28_000,
@@ -38,7 +39,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /claude-opus-5/i,
 		profile: {
-			intelligence: { low: 80, medium: 87, high: 93, xhigh: 96 },
+			intelligence: { low: 80, medium: 87, high: 93, xhigh: 96, max: 98 },
 			baseTps: 55,
 			baseTtftMs: 1500,
 			prefillTps: 32_000,
@@ -49,7 +50,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /claude-opus-4/i,
 		profile: {
-			intelligence: { low: 76, medium: 83, high: 89, xhigh: 92 },
+			intelligence: { low: 76, medium: 83, high: 89, xhigh: 92, max: 94 },
 			baseTps: 55,
 			baseTtftMs: 1500,
 			prefillTps: 30_000,
@@ -60,7 +61,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gpt-6-astra/i,
 		profile: {
-			intelligence: { low: 82, medium: 89, high: 95, xhigh: 98 },
+			intelligence: { low: 82, medium: 89, high: 95, xhigh: 98, max: 99 },
 			baseTps: 48,
 			baseTtftMs: 1900,
 			prefillTps: 30_000,
@@ -71,7 +72,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gemini-4-(argon|carbon)/i,
 		profile: {
-			intelligence: { low: 79, medium: 86, high: 92, xhigh: 96 },
+			intelligence: { low: 79, medium: 86, high: 92, xhigh: 96, max: 98 },
 			baseTps: 75,
 			baseTtftMs: 1300,
 			prefillTps: 45_000,
@@ -82,7 +83,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gemini-4-neon/i,
 		profile: {
-			intelligence: { low: 77, medium: 85, high: 91, xhigh: 95 },
+			intelligence: { low: 77, medium: 85, high: 91, xhigh: 95, max: 97 },
 			baseTps: 90,
 			baseTtftMs: 1100,
 			prefillTps: 50_000,
@@ -93,7 +94,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gpt-6\.2-sol/i,
 		profile: {
-			intelligence: { low: 76, medium: 84, high: 90, xhigh: 94 },
+			intelligence: { low: 76, medium: 84, high: 90, xhigh: 94, max: 96 },
 			baseTps: 85,
 			baseTtftMs: 1200,
 			prefillTps: 45_000,
@@ -106,7 +107,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /claude-sonnet-5/i,
 		profile: {
-			intelligence: { low: 74, medium: 81, high: 87, xhigh: 90 },
+			intelligence: { low: 74, medium: 81, high: 87, xhigh: 90, max: 92 },
 			baseTps: 85,
 			baseTtftMs: 1100,
 			prefillTps: 42_000,
@@ -117,7 +118,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gpt-6(\.1)?-sol/i,
 		profile: {
-			intelligence: { low: 73, medium: 80, high: 86, xhigh: 90 },
+			intelligence: { low: 73, medium: 80, high: 86, xhigh: 90, max: 92 },
 			baseTps: 90,
 			baseTtftMs: 1100,
 			prefillTps: 45_000,
@@ -128,7 +129,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gemini-4-hydrogen/i,
 		profile: {
-			intelligence: { low: 71, medium: 78, high: 84, xhigh: 88 },
+			intelligence: { low: 71, medium: 78, high: 84, xhigh: 88, max: 90 },
 			baseTps: 115,
 			baseTtftMs: 900,
 			prefillTps: 60_000,
@@ -139,7 +140,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gpt-6\.1-terra/i,
 		profile: {
-			intelligence: { low: 68, medium: 75, high: 81, xhigh: 85 },
+			intelligence: { low: 68, medium: 75, high: 81, xhigh: 85, max: 87 },
 			baseTps: 120,
 			baseTtftMs: 850,
 			prefillTps: 55_000,
@@ -150,7 +151,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /kimi-k3|grok-4\.7/i,
 		profile: {
-			intelligence: { low: 70, medium: 77, high: 83, xhigh: 87 },
+			intelligence: { low: 70, medium: 77, high: 83, xhigh: 87, max: 89 },
 			baseTps: 90,
 			baseTtftMs: 1100,
 			prefillTps: 40_000,
@@ -163,7 +164,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gemini-3\.8-flash/i,
 		profile: {
-			intelligence: { low: 63, medium: 71, high: 77, xhigh: 81 },
+			intelligence: { low: 63, medium: 71, high: 77, xhigh: 81, max: 83 },
 			baseTps: 150,
 			baseTtftMs: 650,
 			prefillTps: 75_000,
@@ -172,9 +173,9 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 		},
 	},
 	{
-		match: /claude-haiku-4-5/i,
+		match: /claude-haiku/i,
 		profile: {
-			intelligence: { low: 62, medium: 69, high: 75, xhigh: 78 },
+			intelligence: { low: 62, medium: 69, high: 75, xhigh: 78, max: 80 },
 			baseTps: 140,
 			baseTtftMs: 700,
 			prefillTps: 65_000,
@@ -185,18 +186,18 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gpt-oss-120b/i,
 		profile: {
-			intelligence: { low: 58, medium: 64, high: 68, xhigh: 70 },
+			intelligence: { low: 58, medium: 64, high: 68, xhigh: 70, max: 70 },
 			baseTps: 160,
 			baseTtftMs: 600,
 			prefillTps: 70_000,
-			quotaWeight: 0.2,
+			quotaWeight: 0.25,
 			tier: "fast",
 		},
 	},
 	{
 		match: /step-5/i,
 		profile: {
-			intelligence: { low: 64, medium: 71, high: 76, xhigh: 80 },
+			intelligence: { low: 64, medium: 71, high: 76, xhigh: 80, max: 82 },
 			baseTps: 110,
 			baseTtftMs: 900,
 			prefillTps: 50_000,
@@ -204,26 +205,26 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 			tier: "fast",
 		},
 	},
-
-	// --- Known Free / Promotional Models (OpenCode Go, Meta previews, etc.) ---
 	{
-		match: /muse-ember/i,
+		match: /muse-spark/i,
 		profile: {
-			intelligence: { low: 57, medium: 64, high: 70, xhigh: 73 },
-			baseTps: 130,
-			baseTtftMs: 750,
+			intelligence: { low: 62, medium: 69, high: 75, xhigh: 79, max: 81 },
+			baseTps: 125,
+			baseTtftMs: 800,
 			prefillTps: 60_000,
-			quotaWeight: 0.05,
-			tier: "free",
+			quotaWeight: 0.14,
+			tier: "fast",
 		},
 	},
+
+	// --- Peer Free / Promotional Models (equal neutral priors; capped below d3 so paid workhorses handle moderate+ tasks) ---
 	{
-		match: /subq-savant|beam-contributor|iceman-contributor/i,
+		match: /muse-ember|subq-savant|beam-contributor|iceman-contributor/i,
 		profile: {
-			intelligence: { low: 56, medium: 63, high: 69, xhigh: 72 },
+			intelligence: { low: 52, medium: 58, high: 63, xhigh: 66, max: 68 },
 			baseTps: 120,
-			baseTtftMs: 850,
-			prefillTps: 55_000,
+			baseTtftMs: 800,
+			prefillTps: 58_000,
 			quotaWeight: 0.05,
 			tier: "free",
 		},
@@ -231,9 +232,9 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /llama|meta/i,
 		profile: {
-			intelligence: { low: 58, medium: 65, high: 71, xhigh: 74 },
-			baseTps: 140,
-			baseTtftMs: 700,
+			intelligence: { low: 58, medium: 65, high: 71, xhigh: 74, max: 76 },
+			baseTps: 135,
+			baseTtftMs: 750,
 			prefillTps: 65_000,
 			quotaWeight: 0.15,
 			tier: "fast",
@@ -252,13 +253,26 @@ export function isChatEligibleModel(model: Model<Api>): boolean {
 	return true;
 }
 
+function resolveSupportedEfforts(model: Model<Api>): EffortLevel[] {
+	if (!model.reasoning) return ["low"];
+	if ("thinking" in model && model.thinking && typeof model.thinking === "object" && "efforts" in model.thinking) {
+		const raw = model.thinking.efforts;
+		if (Array.isArray(raw) && raw.length > 0) {
+			const valid = EFFORT_LEVELS.filter((e) => raw.includes(e));
+			if (valid.length > 0) return valid;
+		}
+	}
+	return ["low", "medium", "high", "xhigh"];
+}
+
+
 function inferFallbackProfile(model: Model<Api>, free: boolean): ModelProfile {
 	if (free) {
 		return {
-			intelligence: { low: 55, medium: 62, high: 67, xhigh: 70 },
-			baseTps: 115,
-			baseTtftMs: 850,
-			prefillTps: 55_000,
+			intelligence: { low: 51, medium: 57, high: 62, xhigh: 65, max: 67 },
+			baseTps: 120,
+			baseTtftMs: 800,
+			prefillTps: 58_000,
 			quotaWeight: 0.05,
 			tier: "free",
 		};
@@ -267,7 +281,7 @@ function inferFallbackProfile(model: Model<Api>, free: boolean): ModelProfile {
 	const inputPrice = model.cost?.input ?? 2;
 	if (inputPrice >= 4) {
 		return {
-			intelligence: { low: 76, medium: 83, high: 89, xhigh: 93 },
+			intelligence: { low: 76, medium: 83, high: 89, xhigh: 93, max: 95 },
 			baseTps: 60,
 			baseTtftMs: 1400,
 			prefillTps: 35_000,
@@ -277,7 +291,7 @@ function inferFallbackProfile(model: Model<Api>, free: boolean): ModelProfile {
 	}
 	if (inputPrice >= 1.5) {
 		return {
-			intelligence: { low: 70, medium: 77, high: 83, xhigh: 87 },
+			intelligence: { low: 70, medium: 77, high: 83, xhigh: 87, max: 89 },
 			baseTps: 85,
 			baseTtftMs: 1100,
 			prefillTps: 45_000,
@@ -286,7 +300,7 @@ function inferFallbackProfile(model: Model<Api>, free: boolean): ModelProfile {
 		};
 	}
 	return {
-		intelligence: { low: 60, medium: 67, high: 73, xhigh: 77 },
+		intelligence: { low: 60, medium: 67, high: 73, xhigh: 77, max: 79 },
 		baseTps: 130,
 		baseTtftMs: 750,
 		prefillTps: 60_000,
@@ -339,7 +353,6 @@ export function scanAvailableModels(
 	const discovered: DiscoveredModel[] = [];
 	const seen = new Set<string>();
 
-	// Re-evaluate cached provider quotas against `now` so expired windows immediately reset.
 	const liveQuotaByProvider = new Map<string, { pressure: number; exhausted: boolean }>();
 	if (quotaSnapshot) {
 		for (const [provider, raw] of Object.entries(quotaSnapshot.providers)) {
@@ -379,11 +392,12 @@ export function scanAvailableModels(
 			key,
 			model,
 			isFree: free,
+			supportedEfforts: resolveSupportedEfforts(model),
+			telemetrySamples: stats?.samples ?? 0,
 			profile,
 			effectiveTps,
 			effectiveTtftMs,
 			recentErrorPenalty: computeRecentErrorPenalty(stats, now),
-			// Unknown providers (e.g. Google / antigravity-cli) remain neutral 1.0x.
 			quotaPressure: quota ? quota.pressure : 1.0,
 			quotaExhausted: quota ? quota.exhausted : false,
 		});

@@ -1,12 +1,12 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 
-export type EffortLevel = "low" | "medium" | "high" | "xhigh";
+export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 export type Difficulty = 1 | 2 | 3 | 4 | 5;
 export type TaskKind = "qa" | "code" | "research" | "debug" | "refactor";
 export type OutputScale = "s" | "m" | "l";
 export type ModelTier = "free" | "fast" | "balanced" | "frontier";
 
-export const EFFORT_LEVELS: readonly EffortLevel[] = ["low", "medium", "high", "xhigh"];
+export const EFFORT_LEVELS: readonly EffortLevel[] = ["low", "medium", "high", "xhigh", "max"];
 
 /** Multiplier for hidden reasoning tokens relative to visible output tokens. */
 export const THINKING_TOKEN_RATIO: Record<EffortLevel, number> = {
@@ -14,6 +14,7 @@ export const THINKING_TOKEN_RATIO: Record<EffortLevel, number> = {
 	medium: 1.1,
 	high: 2.4,
 	xhigh: 4.2,
+	max: 5.5,
 };
 
 export const OUTPUT_SCALE_TOKENS: Record<OutputScale, number> = {
@@ -24,12 +25,13 @@ export const OUTPUT_SCALE_TOKENS: Record<OutputScale, number> = {
 
 /** Minimum effective intelligence score required for each difficulty tier. */
 export const DIFFICULTY_MIN_INTELLIGENCE: Record<Difficulty, number> = {
-	1: 42,
-	2: 56,
-	3: 70,
-	4: 82,
-	5: 90,
+	1: 50,
+	2: 64,
+	3: 76,
+	4: 85,
+	5: 92,
 };
+
 
 export interface Classification {
 	difficulty: Difficulty;
@@ -88,6 +90,8 @@ export interface DiscoveredModel {
 	key: string; // `${provider}/${id}`
 	model: Model<Api>;
 	isFree: boolean;
+	supportedEfforts: EffortLevel[];
+	telemetrySamples: number;
 	profile: ModelProfile;
 	effectiveTps: number;
 	effectiveTtftMs: number;
@@ -146,8 +150,9 @@ export interface RouterConfig {
 	 * current model and downgrading thinking effort instead of paying a cold re-prefill.
 	 */
 	cacheKeepContextTokens: number;
-	/** Thinking effort to use for free/promotional reasoning models (default: "xhigh"). */
+	/** Target thinking effort for free/promotional reasoning models (clamped to each model's max supported effort; default: "max"). */
 	freeModelEffort: EffortLevel;
+
 	/** Per-model manual overrides keyed by `${provider}/${id}`. */
 
 	modelOverrides: Record<string, ModelOverride>;

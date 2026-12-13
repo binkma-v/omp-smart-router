@@ -12,7 +12,14 @@ const DAY_MS = 24 * HOUR_MS;
 function fakeModel(
 	provider: string,
 	id: string,
-	opts: { input?: number; output?: number; cacheWrite?: number; ctx?: number | null; reasoning?: boolean } = {},
+	opts: {
+		input?: number;
+		output?: number;
+		cacheWrite?: number;
+		ctx?: number | null;
+		reasoning?: boolean;
+		efforts?: string[];
+	} = {},
 ): Model<Api> {
 	return {
 		id,
@@ -21,6 +28,7 @@ function fakeModel(
 		provider,
 		baseUrl: "http://127.0.0.1:4000",
 		reasoning: opts.reasoning ?? true,
+		thinking: opts.efforts ? { mode: "effort", efforts: opts.efforts } : undefined,
 		input: ["text"],
 		cost: {
 			input: opts.input ?? 2,
@@ -34,11 +42,26 @@ function fakeModel(
 }
 
 const SAMPLE_MODELS: Model<Api>[] = [
-	fakeModel("opencode-go", "muse-ember-1.1-free", { input: 0, output: 0, ctx: 262_144 }),
-	fakeModel("opencode-go", "meta-llama-5-preview", { input: 0, output: 0, ctx: 262_144 }),
+	fakeModel("opencode-go", "muse-ember-1.1-free", {
+		input: 0,
+		output: 0,
+		ctx: 262_144,
+		efforts: ["minimal", "low", "medium", "high", "xhigh", "max"],
+	}),
+	fakeModel("opencode-go", "beam-contributor", {
+		input: 0,
+		output: 0,
+		ctx: 1_048_576,
+		efforts: ["minimal", "low", "medium", "high", "xhigh"],
+	}),
 	fakeModel("opencode-go", "gemini-embedding-2", { input: 0, output: 0, ctx: null }),
 	fakeModel("antigravity-cli", "gemini-3.8-flash", { input: 0.75, output: 3.75 }),
-	fakeModel("antigravity-cli", "gemini-4-neon", { input: 3, output: 15 }),
+	fakeModel("antigravity-cli", "gemini-4-hydrogen", { input: 1.5, output: 7.5 }),
+	fakeModel("antigravity-cli", "gemini-4-neon", {
+		input: 3,
+		output: 15,
+		efforts: ["low", "medium", "high", "xhigh", "max"],
+	}),
 	fakeModel("openai-codex", "gpt-6.2-sol", { input: 2, output: 10, ctx: 500_000 }),
 	fakeModel("anthropic", "claude-opus-5-5", { input: 4, output: 20, cacheWrite: 5 }),
 ];
@@ -52,6 +75,15 @@ const easyTurn: Classification = {
 	source: "llm",
 };
 
+const moderateTurn: Classification = {
+	difficulty: 3,
+	kind: "code",
+	outputScale: "m",
+	expectedOutputTokens: 750,
+	classifierMs: 150,
+	source: "llm",
+};
+
 const hardResearchTurn: Classification = {
 	difficulty: 5,
 	kind: "research",
@@ -62,20 +94,21 @@ const hardResearchTurn: Classification = {
 };
 
 describe("omp-smart-router catalog, quota & scorer", () => {
-	test("scans free/promotional models and filters out embeddings", () => {
+	test("scans free/promotional models, filters embeddings, and detects per-model max effort", () => {
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
 		const keys = catalog.map((m) => m.key);
 		expect(keys).toContain("opencode-go/muse-ember-1.1-free");
-		expect(keys).toContain("opencode-go/meta-llama-5-preview");
+		expect(keys).toContain("opencode-go/beam-contributor");
 		expect(keys).not.toContain("opencode-go/gemini-embedding-2");
 
-		const meta = catalog.find((m) => m.key === "opencode-go/meta-llama-5-preview")!;
-		expect(meta.isFree).toBe(true);
-		expect(meta.profile.tier).toBe("free");
-		expect(meta.profile.quotaWeight).toBeLessThanOrEqual(0.05);
+		const muse = catalog.find((m) => m.key === "opencode-go/muse-ember-1.1-free")!;
+		const beam = catalog.find((m) => m.key === "opencode-go/beam-contributor")!;
+		expect(muse.supportedEfforts).toContain("max");
+		expect(beam.supportedEfforts).not.toContain("max");
+		expect(beam.supportedEfforts).toContain("xhigh");
 	});
 
-	test("routes short-context easy turn to a free fast model at max (xhigh) effort", () => {
+	test("routes short-context easy turn to a free model at its highest supported effort (max)", () => {
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
 		const decision = chooseRoute({
 			catalog,
@@ -87,10 +120,38 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		});
 		expect(decision).toBeDefined();
 		expect(decision!.chosen.isFree).toBe(true);
-		expect(decision!.chosen.effort).toBe("xhigh");
+		expect(decision!.chosen.effort).toBe("max");
 		expect(decision!.switchedModel).toBe(true);
 	});
 
+	test("clamps free model effort to xhigh when model does not support max", () => {
+		const onlyBeam = SAMPLE_MODELS.filter((m) => m.id !== "muse-ember-1.1-free");
+		const catalog = scanAvailableModels(onlyBeam, DEFAULT_CONFIG, {});
+		const decision = chooseRoute({
+			catalog,
+			classification: easyTurn,
+			currentModelKey: "antigravity-cli/gemini-4-neon",
+			contextTokens: 1_000,
+			config: DEFAULT_CONFIG,
+		});
+		expect(decision).toBeDefined();
+		expect(decision!.chosen.modelKey).toBe("opencode-go/beam-contributor");
+		expect(decision!.chosen.effort).toBe("xhigh");
+	});
+
+	test("uses paid workhorse (not free model) for moderate d3 coding/research turns", () => {
+		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
+		const decision = chooseRoute({
+			catalog,
+			classification: moderateTurn,
+			currentModelKey: "opencode-go/muse-ember-1.1-free",
+			contextTokens: 3_000,
+			config: DEFAULT_CONFIG,
+		});
+		expect(decision).toBeDefined();
+		expect(decision!.chosen.isFree).toBe(false);
+		expect(decision!.chosen.intelligence).toBeGreaterThanOrEqual(76);
+	});
 
 	test("preserves KV cache on long-context easy turn by downgrading thinking instead of switching", () => {
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
@@ -110,29 +171,29 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(decision!.chosen.estimatedPrefillTokens).toBe(0);
 	});
 
-	test("escalates from free model to frontier high/xhigh on d5 research turn", () => {
+	test("escalates from free model to frontier high/xhigh/max on d5 research turn", () => {
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
 		const decision = chooseRoute({
 			catalog,
 			classification: hardResearchTurn,
 			currentModelKey: "opencode-go/muse-ember-1.1-free",
-			currentEffort: "low",
+			currentEffort: "max",
 			contextTokens: 8_000,
 			config: DEFAULT_CONFIG,
 		});
 		expect(decision).toBeDefined();
 		expect(decision!.switchedModel).toBe(true);
 		expect(decision!.chosen.tier).toBe("frontier");
-		expect(decision!.chosen.intelligence).toBeGreaterThanOrEqual(90);
-		expect(["high", "xhigh"]).toContain(decision!.chosen.effort);
+		expect(decision!.chosen.intelligence).toBeGreaterThanOrEqual(92);
+		expect(["high", "xhigh", "max"]).toContain(decision!.chosen.effort);
 	});
 
 	test("avoids models with recent consecutive errors", () => {
 		const now = Date.now();
 		const telemetry: TelemetryStore = {
-			"opencode-go/meta-llama-5-preview": {
-				emaTps: 140,
-				emaTtftMs: 700,
+			"opencode-go/muse-ember-1.1-free": {
+				emaTps: 120,
+				emaTtftMs: 800,
 				samples: 3,
 				consecutiveErrors: 3,
 				lastErrorAt: now - 30_000,
@@ -148,8 +209,8 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 			config: DEFAULT_CONFIG,
 		});
 		expect(decision).toBeDefined();
-		expect(decision!.chosen.modelKey).not.toBe("opencode-go/meta-llama-5-preview");
-		expect(decision!.chosen.modelKey).toBe("opencode-go/muse-ember-1.1-free");
+		expect(decision!.chosen.modelKey).not.toBe("opencode-go/muse-ember-1.1-free");
+		expect(decision!.chosen.modelKey).toBe("opencode-go/beam-contributor");
 	});
 
 	test("computes 5h spike pressure, 7d pacing pressure, and expiring surplus discount", () => {
