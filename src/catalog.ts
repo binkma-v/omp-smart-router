@@ -365,6 +365,9 @@ export function scanAvailableModels(
 			recentErrorPenalty: computeRecentErrorPenalty(stats, now),
 			quotaPressure: 1,
 			quotaExhausted: false,
+			judgeMs: stats?.judgeMs,
+			judgeSamples: stats?.judgeSamples ?? 0,
+			judgeBlocked: (stats?.judgeBlockedUntil ?? 0) > now,
 		});
 	}
 

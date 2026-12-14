@@ -20,8 +20,12 @@ fs.writeFileSync(path.join(home, ".omp", "agent", "models.yml"),
 	`providers:\n  gateway:\n    baseUrl: http://127.0.0.1:${gateway.port}\n    transport: pi-native\n    apiKey: test\n`);
 
 let judgeReply = "";
+let judgeCalls = 0;
 mock.module("@oh-my-pi/pi-ai", () => ({
-	completeSimple: async () => ({ content: [{ type: "text", text: judgeReply }] }),
+	completeSimple: async () => {
+		judgeCalls++;
+		return { content: [{ type: "text", text: judgeReply }] };
+	},
 }));
 
 function model(provider: string, id: string, int: number, free = false) {
@@ -86,6 +90,71 @@ describe("extension wiring", () => {
 			to: { model: "anthropic/claude-opus-5-5", effort: "high" }, direction: 1,
 		});
 		expect(records[3]).toMatchObject({ cls: { d: 5 }, chosen: { model: "anthropic/claude-opus-5-5", billing: "subscription" } });
+	});
+
+	test("classifies once per prompt, routes easy-turn subagents cheaply, and measures first-token latency", async () => {
+		const { default: smartRouter } = await import("../../src/index.ts");
+		const muse = model("opencode-go", "muse-ember-1.1-free", 40.8, true);
+		const opus = model("anthropic", "claude-opus-5-5", 59.1);
+		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
+		let thinking = "high";
+		const ctx = {
+			mode: "interactive", hasUI: true, model: opus as unknown,
+			ui: { setStatus() {}, notify() {} },
+			sessionManager: { getSessionId: () => "s2", getBranch: () => [], getLeafId: () => "leaf" },
+			modelRegistry: { getAvailable: () => [muse, opus], getApiKey: async () => "key" },
+			getContextUsage: () => ({ tokens: 2_000 }),
+		};
+		smartRouter({
+			on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, fn),
+			registerCommand() {},
+			setModel: async (next: unknown) => { ctx.model = next; return true; },
+			setThinkingLevel: (level: string) => { thinking = level; },
+			getThinkingLevel: () => thinking,
+		} as never);
+		const fire = (name: string, event: unknown = {}) => handlers.get(name)!(event, ctx);
+		const easy = '{"d":1,"k":"qa","phase":"analysis","out":"s","follow":false,"goal":"explain a protocol","reasoning":0.1,"novelty":0,"complexity":0,"uncertainty":0,"execution":0.5,"confidence":0.9}';
+
+		await fire("session_start");
+		judgeReply = easy;
+		const calls = judgeCalls;
+		await fire("before_agent_start", { reason: "prompt", prompt: "SMTP 是啥" });
+		expect(ctx.model).toBe(muse);
+		// OMP re-runs the hook after our model switch: no second judge call, no second route.
+		await fire("before_agent_start", { reason: "prompt", prompt: "SMTP 是啥" });
+		expect(judgeCalls).toBe(calls + 1);
+
+		expect(await fire("before_subagent_spawn", { agent: "task", modelRole: "task", patterns: [] }))
+			.toMatchObject({ model: "opencode-go/muse-ember-1.1-free:max" });
+		expect(await fire("before_subagent_spawn", { agent: "task", modelRole: "task", patterns: ["anthropic/*"] })).toBeUndefined();
+		expect(await fire("before_subagent_spawn", { agent: "explore", modelRole: "smol", patterns: [] })).toBeUndefined();
+
+		await fire("turn_start");
+		await Bun.sleep(80);
+		await fire("message_update");
+		await Bun.sleep(350);
+		await fire("turn_end", { message: { role: "assistant", stopReason: "stop", content: [], usage: { output: 120 } }, toolResults: [] });
+		await fire("agent_end");
+		const telemetry = JSON.parse(fs.readFileSync(path.join(home, ".omp", "agent", "smart-router-telemetry.json"), "utf8"));
+		const museStats = telemetry["opencode-go/muse-ember-1.1-free"];
+		expect(museStats.emaTtftMs).toBeGreaterThanOrEqual(80);
+		expect(museStats.emaTtftMs).toBeLessThan(400);
+		expect(museStats.judgeSamples).toBeGreaterThanOrEqual(1);
+
+		// The same text after its turn started is a new prompt.
+		await fire("before_agent_start", { reason: "prompt", prompt: "SMTP 是啥" });
+		expect(judgeCalls).toBe(calls + 2);
+
+		judgeReply = '{"d":5,"k":"research","phase":"design","out":"l","follow":false,"goal":"derive invariants","reasoning":0.95,"novelty":0.9,"complexity":0.9,"uncertainty":0.8,"execution":0.1,"confidence":0.9}';
+		await fire("turn_start");
+		await fire("before_agent_start", { reason: "prompt", prompt: "推导状态迁移中断后的恢复不变量" });
+		expect(ctx.model).toBe(opus);
+		expect(await fire("before_subagent_spawn", { agent: "task", modelRole: "task", patterns: [] })).toBeUndefined();
+
+		const file = path.join(home, ".omp", "agent", "smart-router-decisions.jsonl");
+		const records = fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((r) => r.session === "s2");
+		expect(records.filter((r) => r.t === "route").length).toBe(3);
+		expect(records.filter((r) => r.t === "subagent").length).toBe(1);
 		gateway.stop(true);
 	});
 });

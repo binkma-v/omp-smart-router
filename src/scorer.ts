@@ -2,12 +2,15 @@ import {
 	type Billing,
 	type CandidateEvaluation,
 	type Classification,
+	CONTEXT_WEIGHT_BY_DIFFICULTY,
 	DIFFICULTY_MIN_INTELLIGENCE,
 	type Difficulty,
 	type DiscoveredModel,
 	EFFORT_LEVELS,
 	type EffortLevel,
 	type EscalationSignal,
+	FREE_MAX_DIFFICULTY,
+	GREEDY_PRESSURE,
 	LATENCY_WEIGHT_BY_DIFFICULTY,
 	type MidTaskEscalationConfig,
 	type MidTaskState,
@@ -33,13 +36,14 @@ const MIN_EFFORT: Record<Difficulty, EffortLevel> = {
 	5: "xhigh",
 };
 
-function reasoningEfforts(item: DiscoveredModel, input: RouteInput): EffortLevel[] {
+function reasoningEfforts(item: DiscoveredModel, input: RouteInput, difficulty: Difficulty): EffortLevel[] {
 	const { classification, currentModelKey, currentEffort } = input;
-	let floor = EFFORT_LEVELS.indexOf(MIN_EFFORT[classification.difficulty]);
-	// Preserve a stronger setting only when continuing substantive work on this model.
-	if (classification.continued && item.key === currentModelKey && currentEffort) {
+	let floor = EFFORT_LEVELS.indexOf(MIN_EFFORT[difficulty]);
+	// Preserve a stronger setting when continuing substantive work on this model, and in full
+	// for an easy aside inside a hard task.
+	if ((classification.continued || classification.holdCurrent) && item.key === currentModelKey && currentEffort) {
 		const current = EFFORT_LEVELS.indexOf(currentEffort);
-		floor = Math.max(floor, current - (classification.stepDown ? 1 : 0));
+		floor = Math.max(floor, current - (classification.stepDown && !classification.holdCurrent ? 1 : 0));
 	}
 	const eligible = item.supportedEfforts.filter((effort) => EFFORT_LEVELS.indexOf(effort) >= floor);
 	return eligible.length ? eligible : item.supportedEfforts.slice(-1);
@@ -50,6 +54,8 @@ function evaluateCandidate(
 	effort: EffortLevel,
 	input: RouteInput,
 	minIntelligence: number,
+	requiredIntelligence: number,
+	greedy: boolean,
 ): CandidateEvaluation {
 	const { classification, currentModelKey, contextTokens, config } = input;
 	const isSameModel = item.key === currentModelKey;
@@ -111,12 +117,14 @@ function evaluateCandidate(
 		: 0.35 * quotaPerToken;
 	const outputPenalty = (totalGeneratedTokens / 2000) * outputRate;
 
+	// Staying for the warm cache is an easy-turn preference; hard turns go by capability.
 	const longContextStayDiscount =
-		isSameModel && contextTokens >= config.cacheKeepContextTokens ? 0.55 : 1.0;
+		isSameModel && contextTokens >= config.cacheKeepContextTokens && classification.difficulty <= 2 ? 0.55 : 1.0;
 
 	const latencyTerm = (estimatedLatencySec / 10) * config.weights.latency *
 		LATENCY_WEIGHT_BY_DIFFICULTY[classification.difficulty];
-	const prefillTerm = prefillPenalty * config.weights.prefillToken;
+	const prefillTerm = prefillPenalty * config.weights.prefillToken *
+		CONTEXT_WEIGHT_BY_DIFFICULTY[classification.difficulty];
 	const outputTerm = outputPenalty * config.weights.outputToken;
 	const quotaTerm =
 		item.profile.quotaWeight * effectiveQuotaPressure * config.weights.quota * longContextStayDiscount;
@@ -153,6 +161,8 @@ function evaluateCandidate(
 		tier: item.profile.tier,
 		isFree: item.isFree,
 		billing,
+		greedy,
+		requiredIntelligence,
 		isSameModel,
 		intelligence,
 		intelligenceSource: explicit ? "override" : item.intelligenceSource,
@@ -205,6 +215,11 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 
 	const allCandidates: CandidateEvaluation[] = [];
 	for (const item of pool) {
+		// Quota that would otherwise expire unused buys one difficulty level more on that provider.
+		const greedy = !item.isFree && item.quotaPressure < GREEDY_PRESSURE && !classification.holdCurrent &&
+			classification.difficulty >= 2 && classification.difficulty < 5;
+		const difficulty = (greedy ? classification.difficulty + 1 : classification.difficulty) as Difficulty;
+		const requiredIntelligence = DIFFICULTY_MIN_INTELLIGENCE[difficulty];
 		let efforts: readonly EffortLevel[];
 		if (!item.model.reasoning) {
 			efforts = ["low"];
@@ -219,11 +234,11 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 				"xhigh";
 			efforts = [bestFreeEffort];
 		} else {
-			efforts = reasoningEfforts(item, input);
+			efforts = reasoningEfforts(item, input, difficulty);
 		}
 
 		for (const effort of efforts) {
-			allCandidates.push(evaluateCandidate(item, effort, input, minIntelligence));
+			allCandidates.push(evaluateCandidate(item, effort, input, minIntelligence, requiredIntelligence, greedy));
 		}
 	}
 
@@ -235,7 +250,11 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 		.map((item) => item.key));
 	const healthy = allCandidates.filter((c) => healthyKeys.has(c.modelKey));
 	const available = healthy.length ? healthy : allCandidates;
-	let eligible = available.filter((c) => c.intelligence >= minIntelligence);
+	// Capability first: clear the difficulty bar, and leave d3+ to paid models while one qualifies.
+	const qualifies = (c: CandidateEvaluation) => c.intelligence >= c.requiredIntelligence;
+	const freeAllowed = classification.difficulty <= FREE_MAX_DIFFICULTY;
+	let eligible = available.filter((c) => qualifies(c) && (freeAllowed || !c.isFree));
+	if (!eligible.length) eligible = available.filter(qualifies);
 	if (!eligible.length) {
 		const maxQ = Math.max(...available.map((c) => c.intelligence));
 		eligible = available.filter((c) => c.intelligence >= maxQ - 2);
@@ -272,9 +291,18 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 
 	let keptCache = chosen.isSameModel;
 
+	// An easy aside inside a hard task keeps the current model and effort.
+	const held = classification.holdCurrent && !currentUnhealthy
+		? available.filter((c) => c.isSameModel).sort((a, b) => a.totalScore - b.totalScore)[0]
+		: undefined;
+	if (held) {
+		chosen = held;
+		keptCache = true;
+	}
+
 	// Hysteresis & KV-cache protection: do not switch away from a healthy active model
 	// unless the alternative delivers a clear margin over the best same-model effort.
-	if (!chosen.isSameModel && bestSameModel && !currentUnhealthy) {
+	if (!held && !chosen.isSameModel && bestSameModel && !currentUnhealthy) {
 		const isLongEasy =
 			classification.difficulty <= 2 && contextTokens >= config.cacheKeepContextTokens;
 		const steppingDown = classification.continued && chosen.intelligence < bestSameModel.intelligence;

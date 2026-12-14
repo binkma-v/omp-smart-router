@@ -19,6 +19,7 @@ import {
 	loadQuotaSnapshot,
 	loadTelemetry,
 	patchConfig,
+	recordJudgeTelemetry,
 	recordTurnTelemetry,
 	saveQuotaSnapshot,
 	saveTelemetry,
@@ -28,6 +29,7 @@ import {
 	type Difficulty,
 	type EffortLevel,
 	type MidTaskState,
+	FREE_MAX_DIFFICULTY,
 	OUTPUT_SCALE_TOKENS,
 	type QuotaSnapshot,
 	type RouteDecision,
@@ -120,6 +122,10 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	const previousTasks: PreviousTask[] = [];
 	let taskState: MidTaskState | undefined;
 	let turnStartedAt: number | undefined;
+	let firstTokenAt: number | undefined;
+	// OMP re-runs before_agent_start for the same prompt when a hook changes the model; the
+	// prompt routed here is not classified again until its first turn has started.
+	let routedPrompt: { session: string; prompt: string; at: number } | undefined;
 	let turnModelKey: string | undefined;
 	const pinnedSessions = new Set<string>();
 	// What the router last put in place, to notice changes made outside it (usually /model).
@@ -219,6 +225,12 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		const models = refreshCatalog(ctx);
 		if (models.length === 0) return;
 		const classification = await classifyPrompt(prompt, hasImages, models, config, ctx, previousTasks);
+		const attempt = classification.judgeAttempt;
+		if (attempt) {
+			recordJudgeTelemetry(telemetry, attempt.model, attempt);
+			saveTelemetry(telemetry);
+			if (!attempt.ok) lastScanAt = 0; // let the next prompt see the cooldown
+		}
 		const rawEffort = pi.getThinkingLevel();
 		const currentEffort: EffortLevel | undefined =
 			rawEffort === "low" ||
@@ -250,6 +262,11 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			return;
 		}
 
+		if (routedPrompt?.session === sessionId && routedPrompt.prompt === event.prompt &&
+			Date.now() - routedPrompt.at < 120_000) {
+			return; // same prompt, retried by OMP after our model switch: already routed
+		}
+
 		const before = activeSetting(ctx);
 		if (lastApplied?.session === sessionId && (lastApplied.model !== before.model ||
 			(lastApplied.effort !== undefined && before.effort !== undefined && lastApplied.effort !== before.effort))) {
@@ -274,6 +291,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			pi.setThinkingLevel(decision.chosen.effort);
 		}
 		noteApplied(ctx, decision.chosen);
+		routedPrompt = { session: sessionId, prompt: event.prompt, at: Date.now() };
 		log(routeRecord(sessionId, event.prompt, decision, before, true));
 
 		lastDecision = decision;
@@ -297,6 +315,8 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	pi.on("turn_start", async (_event, ctx) => {
 		if ((ctx.mode as string) === "subagent") return;
 		turnStartedAt = Date.now();
+		firstTokenAt = undefined;
+		routedPrompt = undefined;
 		turnModelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
 	});
 
@@ -394,14 +414,17 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			return;
 		}
 
-		const elapsedMs = turnStartedAt ? Date.now() - turnStartedAt : 0;
+		const now = Date.now();
 		const outputTokens = assistant.usage?.output ?? 0;
-		if (key && outputTokens >= 25 && elapsedMs > 300) {
-			const tps = outputTokens / (elapsedMs / 1000);
-			recordTurnTelemetry(telemetry, key, { tps });
+		// Time to first token, then throughput over the streaming part only.
+		const ttftMs = turnStartedAt && firstTokenAt ? firstTokenAt - turnStartedAt : undefined;
+		const streamMs = turnStartedAt ? now - (firstTokenAt ?? turnStartedAt) : 0;
+		if (key && outputTokens >= 25 && streamMs > 300) {
+			recordTurnTelemetry(telemetry, key, { tps: outputTokens / (streamMs / 1000), ttftMs });
 			saveTelemetry(telemetry);
 		}
 		turnStartedAt = undefined;
+		firstTokenAt = undefined;
 
 		// Mid-task escalation: only runs when tools were invoked (i.e. another turn is coming).
 		if (!taskState?.active || event.toolResults.length === 0 || !config.enabled) return;
@@ -434,6 +457,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			classification: {
 				...lastDecision?.classification,
 				continued: true,
+				holdCurrent: false,
 				stepDown: false,
 				easierTurns: 0,
 				taskDifficulty: Math.max(signal.nextDifficulty, taskState.taskDifficulty ?? 1) as Difficulty,
@@ -490,6 +514,38 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		if (ctx.hasUI) {
 			ctx.ui.notify(`Smart router escalated mid-task: ${lastDecision.reason}`, "info");
 		}
+	});
+
+	pi.on("message_update", async (_event, ctx) => {
+		if ((ctx.mode as string) === "subagent") return;
+		if (turnStartedAt && firstTokenAt === undefined) firstTokenAt = Date.now();
+	});
+
+	// Subagents spawned during an easy turn take the cheap route; hard turns, configured roles
+	// (smol, plan, ...) and explicitly requested models are left to OMP.
+	pi.on("before_subagent_spawn", async (event, ctx) => {
+		if (!config.enabled || !taskState?.active || !lastDecision) return;
+		const spawn = event as { patterns?: string[]; modelRole?: string; agent?: string };
+		if (spawn.patterns?.length) return;
+		if (spawn.modelRole !== undefined && spawn.modelRole !== "default" && spawn.modelRole !== "task") return;
+		const classification = lastDecision.classification;
+		if (classification.difficulty > FREE_MAX_DIFFICULTY) return;
+		const route = chooseRoute({
+			catalog: refreshCatalog(ctx),
+			classification: { ...classification, holdCurrent: false, continued: false, stepDown: false },
+			contextTokens: 0,
+			config,
+		});
+		if (!route) return;
+		const { chosen } = route;
+		log({
+			t: "subagent", session: ctx.sessionManager.getSessionId(), agent: spawn.agent, role: spawn.modelRole,
+			d: classification.difficulty, to: describeCandidate(chosen),
+		});
+		return {
+			model: chosen.model.reasoning ? `${chosen.modelKey}:${chosen.effort}` : chosen.modelKey,
+			note: `router: easy turn d${classification.difficulty}`,
+		};
 	});
 
 	pi.on("agent_end", async (_event, ctx) => {

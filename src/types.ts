@@ -44,6 +44,27 @@ export const LATENCY_WEIGHT_BY_DIFFICULTY: Record<Difficulty, number> = {
 	5: 0.15,
 };
 
+/**
+ * Re-prefill (context switch) cost weight by difficulty. Capability comes first on hard turns;
+ * cache protection matters mostly for easy ones.
+ */
+export const CONTEXT_WEIGHT_BY_DIFFICULTY: Record<Difficulty, number> = {
+	1: 1,
+	2: 0.8,
+	3: 0.3,
+	4: 0.15,
+	5: 0.1,
+};
+
+/** Free models serve d1-d2 only while a paid model qualifies. */
+export const FREE_MAX_DIFFICULTY: Difficulty = 2;
+
+/** A provider below this quota pressure will have quota left at reset: route one difficulty level up. */
+export const GREEDY_PRESSURE = 0.9;
+
+/** Automatic judge candidates need an OMP-rated intelligence of at least this. */
+export const JUDGE_MIN_INTELLIGENCE = 35;
+
 /** free: $0 model; subscription: plan quota is the only marginal cost; metered: billed per token. */
 export type Billing = "free" | "subscription" | "metered";
 
@@ -76,6 +97,10 @@ export interface Classification {
 	source: "heuristic" | "llm" | "history";
 	classifierModel?: string;
 	continued?: boolean;
+	/** The judge call behind this classification, for telemetry. */
+	judgeAttempt?: { model: string; ms: number; ok: boolean; reason?: string };
+	/** An easy request in the middle of a hard task: keep the current model and effort. */
+	holdCurrent?: boolean;
 }
 
 export interface ModelProfile {
@@ -145,6 +170,11 @@ export interface DiscoveredModel {
 	recentErrorPenalty: number;
 	quotaPressure: number;
 	quotaExhausted: boolean;
+	/** Measured judge latency (EMA ms), when this model has served as the classifier. */
+	judgeMs?: number;
+	judgeSamples: number;
+	/** Cooling down after a failed or timed-out judge call. */
+	judgeBlocked: boolean;
 }
 
 export interface TelemetryEntry {
@@ -157,6 +187,10 @@ export interface TelemetryEntry {
 	blockedUntil?: number;
 	blockReason?: string;
 	lastUsedAt: number;
+	judgeMs?: number;
+	judgeSamples?: number;
+	judgeFails?: number;
+	judgeBlockedUntil?: number;
 }
 
 export type TelemetryStore = Record<string, TelemetryEntry>;
@@ -223,7 +257,10 @@ export interface RouterConfig {
 	quotaRefreshIntervalMs: number;
 	/** Timeout for fast difficulty classifier call (ms). */
 	classifierTimeoutMs: number;
-	/** Prefer these models (in order) for the lightweight classifier call. */
+	/**
+	 * Judge models to try first, in order. Empty (default): pick automatically from OMP scores,
+	 * measured judge latency and quota cost.
+	 */
 	classifierModels: string[];
 	/**
 	 * Objective weights balancing speed, token/prefill cost, and quota preservation.
@@ -268,6 +305,10 @@ export interface CandidateEvaluation {
 	tier: ModelTier;
 	isFree: boolean;
 	billing: Billing;
+	/** Routed one difficulty level up because this provider has quota to spare before reset. */
+	greedy: boolean;
+	/** Intelligence bar this candidate had to clear (one level higher when greedy). */
+	requiredIntelligence: number;
 	isSameModel: boolean;
 	intelligence: number;
 	estimatedPrefillTokens: number;

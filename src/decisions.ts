@@ -9,7 +9,7 @@ const MAX_BYTES = 5 * 1024 * 1024;
 const EXCERPT_CHARS = 120;
 
 export interface DecisionRecord {
-	t: "route" | "override" | "escalate" | "recover" | "outcome";
+	t: "route" | "override" | "escalate" | "recover" | "outcome" | "subagent";
 	session: string;
 	at?: string;
 	[key: string]: unknown;
@@ -37,6 +37,7 @@ export function describeCandidate(c: CandidateEvaluation) {
 		effort: c.effort,
 		int: c.intelligence,
 		billing: c.billing,
+		greedy: c.greedy || undefined,
 		score: round(c.totalScore),
 		success: round(c.successPrior),
 		latencySec: round(c.estimatedLatencySec, 1),
@@ -68,6 +69,8 @@ export function routeRecord(
 			continued: c.continued,
 			stepDown: c.stepDown,
 			uncertain: c.uncertain,
+			hold: c.holdCurrent || undefined,
+			judgeAttempt: c.judgeAttempt,
 			goal: c.goal,
 			demand: c.demand,
 		},
@@ -145,11 +148,20 @@ export function formatDecisionLog(records: DecisionRecord[], days: number, file 
 	const llm = routes.filter((r) => (r.cls as { source: string }).source === "llm");
 	const judgeMs = llm.map((r) => (r.cls as { ms: number }).ms).sort((a, b) => a - b);
 	const median = judgeMs.length ? judgeMs[Math.floor(judgeMs.length / 2)]! : 0;
+	const judgeFailures = tally(routes
+		.map((r) => (r.cls as { judgeAttempt?: { ok: boolean; model: string; reason?: string } }).judgeAttempt)
+		.filter((a) => a && !a.ok)
+		.map((a) => `${a!.model.split("/").pop()} ${a!.reason ?? "failed"}`));
+	const held = routes.filter((r) => (r.cls as { hold?: boolean }).hold).length;
+	const greedy = routes.filter((r) => (r.chosen as { greedy?: boolean }).greedy).length;
+	const subagents = records.filter((r) => r.t === "subagent").length;
 	return [
 		`Decision log, last ${days}d: ${routes.length} routed prompts in ${sessions} sessions`,
 		`Difficulty: ${byD.map(([d, n]) => `d${d} ${n}`).join(" · ")}`,
 		`Chosen: ${byModel.slice(0, 6).map(([m, n]) => `${m} ${n}`).join(" · ")}`,
 		`Model switches: ${switched} (${pct(switched)}) · classifier median ${median}ms over ${llm.length} calls`,
+		`Classifier failures: ${judgeFailures.map(([f, n]) => `${f} ${n}`).join(" · ") || "none"}`,
+		`Easy asides held on the current model: ${held} · greedy routes: ${greedy} · cheap subagents: ${subagents}`,
 		`Changed outside the router: ${overrides.length} (stronger ${stronger}, weaker ${weaker})`,
 		`Mid-task escalations: ${escalations.map(([t, n]) => `${t} ${n}`).join(" · ") || "none"}`,
 		`Task endings: ${stops.map(([s, n]) => `${s} ${n}`).join(" · ") || "none"}`,

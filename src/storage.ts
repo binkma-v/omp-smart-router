@@ -17,12 +17,7 @@ export const DEFAULT_CONFIG: RouterConfig = {
 	scanIntervalMs: 10 * 60 * 1000, // rescan available & promotional free models every 10 min
 	quotaRefreshIntervalMs: 3 * 60 * 1000, // refresh 5h/7d usage windows every 3 min in background
 	classifierTimeoutMs: 4500,
-	classifierModels: [
-		"opencode-go/muse-ember-1.1-free",
-		"opencode-go/subq-savant-1.4-free",
-		"antigravity-cli/gemini-4-hydrogen",
-		"anthropic/claude-haiku-4-5",
-	],
+	classifierModels: [], // automatic: see rankJudges()
 	weights: {
 		latency: 1.0,
 		prefillToken: 1.4, // penalize cold cross-model re-prefill
@@ -149,6 +144,7 @@ export function recordTurnTelemetry(
 	if (obs.isError) {
 		const duration = obs.quarantineMs ?? QUARANTINE_DURATION_MS;
 		const next: TelemetryEntry = {
+			...prev,
 			emaTps: prev?.emaTps ?? 60,
 			emaTtftMs: prev?.emaTtftMs ?? 1500,
 			samples: prev?.samples ?? 0,
@@ -171,6 +167,7 @@ export function recordTurnTelemetry(
 			: undefined;
 
 	const next: TelemetryEntry = {
+		...prev,
 		emaTps:
 			validTps !== undefined
 				? prev && prev.samples > 0
@@ -187,6 +184,36 @@ export function recordTurnTelemetry(
 		consecutiveErrors: 0,
 		lastUsedAt: now,
 	};
+	store[modelKey] = next;
+	return next;
+}
+
+const JUDGE_COOLDOWN_MS = 10 * 60 * 1000;
+const JUDGE_COOLDOWN_MAX_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * Track the classifier call separately from the model's main-turn telemetry. A failed or
+ * timed-out judge cools down at once (10 min, doubling per repeat, capped at 6 h), so the next
+ * prompt tries another judge instead of repeating the same timeout.
+ */
+export function recordJudgeTelemetry(
+	store: TelemetryStore,
+	modelKey: string,
+	obs: { ms: number; ok: boolean },
+	now = Date.now(),
+): TelemetryEntry {
+	const prev = store[modelKey];
+	const base: TelemetryEntry = prev ?? { emaTps: 60, emaTtftMs: 1200, samples: 0, consecutiveErrors: 0, lastUsedAt: now };
+	let next: TelemetryEntry;
+	if (obs.ok) {
+		const samples = (base.judgeSamples ?? 0) + 1;
+		const judgeMs = base.judgeMs === undefined ? obs.ms : base.judgeMs * (1 - EMA_ALPHA) + obs.ms * EMA_ALPHA;
+		next = { ...base, judgeMs, judgeSamples: samples, judgeFails: 0, judgeBlockedUntil: undefined };
+	} else {
+		const fails = (base.judgeFails ?? 0) + 1;
+		const cooldown = Math.min(JUDGE_COOLDOWN_MAX_MS, JUDGE_COOLDOWN_MS * 2 ** (fails - 1));
+		next = { ...base, judgeFails: fails, judgeBlockedUntil: now + cooldown };
+	}
 	store[modelKey] = next;
 	return next;
 }

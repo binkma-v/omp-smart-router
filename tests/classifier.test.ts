@@ -126,3 +126,37 @@ test("shares recent goals and tool feedback without forwarding raw conversation"
 	for (const key of ["goal1","goal3","failedTurns"]) expect(data).toContain(key);
 	expect(data).not.toContain("private-");
 });
+
+test("an easy aside during a hard task holds the model, and 继续 returns to the hard task", async () => {
+	answer = '{"d":4,"k":"code","phase":"design","goal":"design scheduler"}';
+	const design = await classifyPrompt("Design a scheduler", false, catalog, DEFAULT_CONFIG, context("设计调度器", "方案如下"));
+	const tasks = [{ sessionId: "current", leafId: "1", classification: design }];
+	answer = '{"d":1,"k":"qa","phase":"analysis","follow":false}';
+	const aside = await classifyPrompt("SMTP 是啥", false, catalog, DEFAULT_CONFIG, context("设计调度器", "方案如下"), tasks);
+	expect(aside).toMatchObject({ difficulty: 1, holdCurrent: true, continued: false });
+	tasks.push({ sessionId: "current", leafId: "3", classification: aside });
+	const later = context("设计调度器", "方案如下", "SMTP 是啥", "邮件协议");
+	const resume = await classifyPrompt("继续", false, catalog, DEFAULT_CONFIG, later, tasks);
+	expect(resume).toMatchObject({ difficulty: 4, continued: true, holdCurrent: false });
+	answer = '{"d":1,"k":"qa","phase":"analysis","follow":false}';
+	const unrelated = await classifyPrompt("SMTP 是啥", false, catalog, DEFAULT_CONFIG, context("看板改成浅色", "已修改"));
+	expect(unrelated.holdCurrent).toBe(false);
+});
+
+test("a failed judge call never rates real work below d3, and reports the failure", async () => {
+	answer = "not json";
+	const rating = await classifyPrompt("把这个函数改成异步的", false, catalog, DEFAULT_CONFIG, context());
+	expect(rating).toMatchObject({ difficulty: 3, source: "heuristic" });
+	expect(rating.judgeAttempt).toMatchObject({ model: catalog[0]!.key, ok: false, reason: "no JSON" });
+	expect((await classifyPrompt("谢谢", false, catalog, DEFAULT_CONFIG, context())).difficulty).toBe(1);
+	expect((await classifyPrompt("把这个函数改成异步的", false, [], DEFAULT_CONFIG, context())).difficulty).toBe(3);
+});
+
+test("sends the rating instructions in the user message, since some gateways drop system prompts", async () => {
+	answer = '{"d":1}';
+	const rating = await classifyPrompt("SMTP 是啥", false, catalog, DEFAULT_CONFIG, context());
+	expect(rating.judgeAttempt).toMatchObject({ ok: true });
+	const request = (judge.mock.calls.at(-1) as unknown as [unknown, { messages: { content: string }[] }])[1];
+	expect(request.messages[0]!.content).toContain("Rate the hardest requested step");
+	expect(request.messages[0]!.content).toContain("SMTP 是啥");
+});

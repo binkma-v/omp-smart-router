@@ -26,15 +26,21 @@ Instead of paying unpredictable pay-as-you-go API bills (or burning your expensi
 ## How It Works
 
 ### 1. 2D `(model, thinking_effort)` Optimization
-The router reads OMP’s `model.int` once per model. Effort controls the reasoning budget independently. `model.tps` initializes throughput and measured EMA takes over after five samples. Missing scores use tier estimates labeled `estimate`. Explicit per-effort `modelOverrides` take precedence and use the same scale as OMP. The router’s default `d1…d5` thresholds are 15, 25, 38, 50 and 58 for both free and paid models.
+The router reads OMP’s `model.int` once per model. Effort controls the reasoning budget independently. `model.tps` initializes throughput and measured EMA takes over after five samples. Missing scores use tier estimates labeled `estimate`. Explicit per-effort `modelOverrides` take precedence and use the same scale as OMP. The `d1…d5` intelligence bars are 15, 25, 38, 50 and 58; a candidate must clear the bar before cost is compared. Free models serve `d1/d2` only; from `d3` up they are used only when no paid model qualifies.
 
 On every turn (`before_agent_start`):
 1. **Task assessment**. The judge estimates reasoning depth, novelty, interacting constraints, uncertainty, mechanical execution and confidence. It sees the current excerpt and up to four turns of structured metadata, including generated goals from the same judge, response type and tool failure counts. Raw history and tool results stay local. After restart, missing summaries are reconstructed using local rules. The default timeout is 4.5 seconds with a 768-token generation cap including provider reasoning.
+   - **Automatic judge choice**: with `classifierModels` empty (the default), judges are OMP-rated models with an intelligence of at least 35, ordered by expected wait plus quota cost. Measured judge latency replaces the estimate after two calls. A judge that fails or times out cools down for 10 minutes at once, doubling per repeat up to 6 hours. Configured `classifierModels` go first.
+   - The rating instructions travel in the user message, because some gateways replace or ignore a custom system prompt.
+   - A failed judge call never guesses low: anything beyond an acknowledgement counts as `d3`.
+   - OMP re-runs `before_agent_start` after the router switches models; each prompt is classified once.
 2. **Effort and model changes**. The paid reasoning floor for `d3 / d4 / d5` is `medium / high / xhigh`, capped by support. A short “continue” inherits the active task without a judge call. A related task needs two consecutive easier assessments in routine execution, verification or wrapup before dropping one level. A new task starts fresh. Failed checks, repeated errors or easy tasks still calling tools after 90 seconds can trigger escalation.
+   - **Easy asides inside hard work**: while a `d4+` task is within the last four turns, a `d1/d2` request keeps the current model and effort; a later “continue” returns to the hard task. Default- or `task`-role subagents spawned during that turn take the cheap/free route; configured roles such as `smol` or `plan` and explicitly requested models are left alone.
+   - **Greedier with spare quota**: a provider below 0.9 quota pressure (quota left unused at reset) is routed one difficulty level up.
 3. **Expected cost**. The router estimates the loss from failure alongside resource costs. Success estimates use model capability priors, with higher penalties for demanding work. They are uncalibrated. Resource terms include
-   - **Cold re-prefill penalty** (token cost + prefill latency when switching models)
+   - **Cold re-prefill penalty** (token cost + prefill latency when switching models). Its weight falls with difficulty, ×1, 0.8, 0.3, 0.15 and 0.1 for `d1…d5`, so context length does not block an upgrade. The long-context stay discount applies to `d1/d2` only.
    - **Generated output + hidden thinking tokens** (scaled by effort level)
-   - **Expected latency** (using **online EMA measured `tok/s`** from your own network/gateway). Its weight falls with difficulty, ×1, 0.8, 0.5, 0.25 and 0.15 for `d1…d5`: on hard work a wrong answer costs more than a wait.
+   - **Expected latency** (measured time-to-first-token and `tok/s` EMA). Its weight falls with difficulty, ×1, 0.8, 0.5, 0.25 and 0.15 for `d1…d5`: on hard work a wrong answer costs more than a wait.
    - **Quota scarcity × live 5h/7d pressure**
 
    Providers in `subscriptionProviders` are billed by plan quota, so their API list prices are ignored and tokens cost quota weight × live quota pressure. Other paid providers keep list prices; free models carry no token cost.
@@ -173,6 +179,7 @@ tests/
 ├── scorer.test.ts     # Unit tests (catalog, billing, KV-cache keep, escalation, 5h/7d quotas, gateway parsing)
 ├── classifier.test.ts # Task continuity and step-down
 ├── decisions.test.ts  # Decision log read/write and summary
+├── judges.test.ts     # Judge ranking, cooldown and measured latency
 └── index.test.ts      # Full hook flow against a mock OMP in a throwaway HOME
 ```
 

@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 // The harness runs in its own process because HOME, and every path derived from it, is fixed at startup.
-test("extension wiring logs routes, outcomes and a manual model change", () => {
+test("extension wiring: logging, overrides, one classification per prompt, subagents, TTFT", () => {
 	const home = fs.mkdtempSync(path.join(os.tmpdir(), "router-home-"));
 	try {
 		const harness = path.join(import.meta.dir, "fixtures", "wiring.harness.ts");
@@ -15,7 +15,8 @@ test("extension wiring logs routes, outcomes and a manual model change", () => {
 		const output = run.stdout.toString() + run.stderr.toString();
 		if (run.exitCode !== 0) console.error(output);
 		expect(run.exitCode).toBe(0);
-		expect(output).toContain("1 pass");
+		expect(output).toContain(" 0 fail");
+		expect(output).toContain("2 pass");
 	} finally {
 		fs.rmSync(home, { recursive: true, force: true });
 	}

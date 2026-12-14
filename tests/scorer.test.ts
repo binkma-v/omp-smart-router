@@ -151,12 +151,15 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(paid?.alternatives.every((candidate) => candidate.intelligence === 36.5)).toBe(true);
 	});
 
-	test("a free model can qualify for d5 and a depleted one yields to a healthy alternative", () => {
+	test("d3+ goes to a qualifying paid model; a free one serves only when none qualifies", () => {
 		const strong = fakeModel("opencode-go", "new-free", { int: 65, input: 0, output: 0 });
 		const catalog = scanAvailableModels([strong, fakeModel("anthropic", "other", { int: 59 })], DEFAULT_CONFIG, {});
 		const input = { catalog, classification: hardResearchTurn, contextTokens: 0, config: DEFAULT_CONFIG };
+		expect(chooseRoute(input)?.chosen).toMatchObject({ isFree: false, intelligence: 59 });
+		catalog[1]!.quotaExhausted = true;
 		expect(chooseRoute(input)?.chosen.intelligence).toBe(65);
 		catalog[0]!.quotaExhausted = true;
+		catalog[1]!.quotaExhausted = false;
 		expect(chooseRoute({ ...input, classification: easyTurn })?.chosen.isFree).toBe(false);
 	});
 
@@ -287,6 +290,50 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(pick(5)).toBe("anthropic/deep");
 	});
 
+	test("the cost of re-sending a long context shrinks as the task gets harder", () => {
+		const catalog = scanAvailableModels([
+			fakeModel("anthropic", "current", { int: 60, efforts: ["xhigh"] }),
+			fakeModel("anthropic", "twin", { int: 60, efforts: ["xhigh"] }),
+		], DEFAULT_CONFIG, {});
+		const gap = (difficulty: 1 | 4) => {
+			const decision = chooseRoute({
+				catalog, classification: { ...hardResearchTurn, difficulty }, currentModelKey: "anthropic/current",
+				contextTokens: 300_000, config: DEFAULT_CONFIG,
+			})!;
+			const twin = decision.alternatives.find((c) => c.modelKey === "anthropic/twin")!;
+			return twin.totalScore - decision.chosen.totalScore;
+		};
+		expect(gap(1)).toBeGreaterThan(10);
+		expect(gap(4)).toBeLessThan(gap(1) * 0.2);
+	});
+
+	test("quota that would expire unused buys one difficulty level more on that provider", () => {
+		const catalog = scanAvailableModels([
+			fakeModel("anthropic", "strong", { int: 55 }),
+			fakeModel("anthropic", "light", { int: 45 }),
+		], DEFAULT_CONFIG, {});
+		const route = (pressure: number) => {
+			for (const item of catalog) item.quotaPressure = pressure;
+			return chooseRoute({ catalog, classification: moderateTurn, contextTokens: 0, config: DEFAULT_CONFIG })!;
+		};
+		expect(route(1).chosen).toMatchObject({ greedy: false, effort: "medium", requiredIntelligence: 38 });
+		const greedy = route(0.6);
+		expect(greedy.chosen).toMatchObject({ greedy: true, effort: "high", requiredIntelligence: 50, intelligence: 55 });
+		expect(greedy.classification.difficulty).toBe(3);
+	});
+
+	test("an easy aside inside a hard task keeps the current model and effort", () => {
+		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
+		const input = {
+			catalog, currentModelKey: "anthropic/claude-opus-5-5", currentEffort: "xhigh" as const,
+			contextTokens: 3_000, config: DEFAULT_CONFIG,
+		};
+		expect(chooseRoute({ ...input, classification: easyTurn })!.chosen.isFree).toBe(true);
+		const held = chooseRoute({ ...input, classification: { ...easyTurn, holdCurrent: true } })!;
+		expect(held).toMatchObject({ switchedModel: false, keptCache: true });
+		expect(held.chosen).toMatchObject({ modelKey: "anthropic/claude-opus-5-5", effort: "xhigh" });
+	});
+
 	test("excludes contributor training-opt-in models by default and filters embeddings", () => {
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
 		const keys = catalog.map((m) => m.key);
@@ -340,18 +387,20 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(decision!.chosen.effort).toBe("xhigh");
 	});
 
-	test("allows a qualifying free model on d3 work", () => {
+	test("d3 work leaves a warm free model for a paid one, however long the context", () => {
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
-		const decision = chooseRoute({
-			catalog,
-			classification: moderateTurn,
-			currentModelKey: "opencode-go/muse-ember-1.1-free",
-			contextTokens: 3_000,
-			config: DEFAULT_CONFIG,
-		});
-		expect(decision).toBeDefined();
-		expect(decision!.chosen.isFree).toBe(true);
-		expect(decision!.chosen.intelligence).toBe(40.8);
+		for (const contextTokens of [3_000, 31_000, 120_000]) {
+			const decision = chooseRoute({
+				catalog,
+				classification: moderateTurn,
+				currentModelKey: "opencode-go/muse-ember-1.1-free",
+				currentEffort: "max",
+				contextTokens,
+				config: DEFAULT_CONFIG,
+			});
+			expect(decision!.chosen.isFree).toBe(false);
+			expect(decision!.switchedModel).toBe(true);
+		}
 	});
 
 	test("preserves KV cache on long-context easy turn by downgrading thinking instead of switching", () => {
