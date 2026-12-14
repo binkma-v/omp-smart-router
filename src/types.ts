@@ -32,6 +32,21 @@ export const DIFFICULTY_MIN_INTELLIGENCE: Record<Difficulty, number> = {
 	5: 58,
 };
 
+/**
+ * Latency matters less as tasks get harder: a wrong answer on a d5 turn costs far more
+ * than an extra minute of thinking. Multiplies `weights.latency`.
+ */
+export const LATENCY_WEIGHT_BY_DIFFICULTY: Record<Difficulty, number> = {
+	1: 1,
+	2: 0.8,
+	3: 0.5,
+	4: 0.25,
+	5: 0.15,
+};
+
+/** free: $0 model; subscription: plan quota is the only marginal cost; metered: billed per token. */
+export type Billing = "free" | "subscription" | "metered";
+
 
 export const TASK_PHASES = ["analysis", "design", "execution", "verification", "wrapup"] as const;
 export type TaskPhase = typeof TASK_PHASES[number];
@@ -180,6 +195,8 @@ export interface MidTaskState {
 	consecutiveToolErrors: number;
 	escalations: number;
 	startContextTokens: number;
+	/** Stop reason of the latest assistant turn, for the decision log. */
+	lastStopReason?: string;
 }
 
 export interface EscalationSignal {
@@ -193,6 +210,13 @@ export interface RouterConfig {
 	enabled: boolean;
 	/** Providers eligible for routing (default: your 4 annual-plan providers). */
 	allowedProviders: string[];
+	/**
+	 * Providers billed by a plan quota rather than per token. Their list prices are ignored;
+	 * token cost is quota weight x live quota pressure instead.
+	 */
+	subscriptionProviders: string[];
+	/** Append every routing decision and task outcome to the local decision log. */
+	decisionLog: boolean;
 	/** Re-scan interval for dynamic model & free-tier discovery (ms). */
 	scanIntervalMs: number;
 	/** Background refresh interval for 5h/7d provider quota snapshots (ms). */
@@ -243,11 +267,13 @@ export interface CandidateEvaluation {
 	effort: EffortLevel;
 	tier: ModelTier;
 	isFree: boolean;
+	billing: Billing;
 	isSameModel: boolean;
 	intelligence: number;
 	estimatedPrefillTokens: number;
 	estimatedThinkingTokens: number;
 	estimatedLatencySec: number;
+	/** List-price USD; 0 for free and subscription models. */
 	estimatedTokenCost: number;
 	quotaPressure: number;
 	totalScore: number; // lower is better

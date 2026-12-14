@@ -33,8 +33,10 @@
 3. **预期成本**。除资源成本外，路由器还估算失败代价。成功率基于模型能力先验，暂未用实际任务结果校准。任务要求越高，失败的代价越大。资源成本包括
    - **跨模型冷切换重 Prefill 代价**（token 成本 + prefill 延迟）
    - **可见输出 + 隐藏思考 token 开销**
-   - **预期端到端耗时**（融合你本机/网关真实测出来的在线 EMA `tok/s`）
+   - **预期端到端耗时**（融合你本机/网关真实测出来的在线 EMA `tok/s`）。耗时权重随难度下降，`d1…d5` 分别乘 1、0.8、0.5、0.25、0.15：难题宁可多等，也不要答错。
    - **配额稀缺度 × 实时 5h/7d 额度压力**
+
+   `subscriptionProviders` 中的服务商按套餐额度计费，忽略 API 标价，token 开销按“配额权重 × 当前额度压力”计算。其他付费服务商仍按标价计费，免费模型不计 token 成本。
 
 ### 2. 切换模型时主动减少 Token 消耗（KV Cache 保护）
 在长对话里贸然跨模型切换，会直接打废上一个 provider 的 prompt KV cache，导致整段历史上下文全部重新 prefill：
@@ -110,6 +112,7 @@ omp -e ./omp-smart-router/src/index.ts
 | `/router quota` | 强制刷新并查看 5h / 7d / 月度用量、重置倒计时和压力乘数 |
 | `/router models` | 列出所有可用模型的 `INT` 和分数来源、实测 EMA `TPS`、配额权重和 `Q-PRES` |
 | `/router dryrun <问题>` | 按当前上下文长度模拟路由决策（不实际发请求） |
+| `/router log [天数]` | 汇总决策日志（默认 7 天）：难度分布、选中模型、切换次数、分类耗时、路由外的手动改动、中途升档和任务结束方式 |
 | `/router scan` | 立刻重扫可用模型、限时免费模型与额度 |
 | `/router pin` / `/router unpin` | 锁定/解锁当前会话的模型 |
 | `/router on` / `/router off` | 全局开启/关闭自动路由 |
@@ -125,6 +128,8 @@ omp -e ./omp-smart-router/src/index.ts
   "enabled": true,
   "lowUsageHours": { "timeZone": "America/Los_Angeles", "startHour": 0, "endHour": 7, "weight": 0.2 },
   "allowedProviders": ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"],
+  "subscriptionProviders": ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"],
+  "decisionLog": true,
   "cacheKeepContextTokens": 16000,
   "switchHysteresis": 0.14,
   "weights": {
@@ -144,6 +149,7 @@ omp -e ./omp-smart-router/src/index.ts
 本地运行缓存文件（权限 `0600`）：
 - `~/.omp/agent/smart-router-telemetry.json` — 在线实测 `tok/s` 与报错退避记录
 - `~/.omp/agent/smart-router-quota.json` — 5h/7d 额度缓存快照
+- `~/.omp/agent/smart-router-decisions.jsonl` — 决策日志：每次路由（含提示词前 120 字）、中途升档、故障切换、任务结束，以及模型或推理档位在路由器之外被改动的记录。超过 5 MB 时轮换为 `.1`。设 `"decisionLog": false` 可关闭。
 
 ---
 
@@ -154,12 +160,16 @@ src/
 ├── index.ts       # OMP 生命周期钩子与 /router 命令
 ├── catalog.ts     # 动态模型扫描、限时免费识别与OMP 智力分与吞吐量
 ├── classifier.ts  # 0-token 启发式直通 + disableReasoning 极低开销分类器
+├── decisions.ts   # 本地决策日志与 /router log 汇总
 ├── quota.ts       # auth-gateway /v1/usage 与 omp usage 抓取 + 5h/7d 节奏模型
 ├── scorer.ts      # 纯函数二维决策与 KV Cache 重 prefill 成本引擎
 ├── storage.ts     # 配置、遥测与配额快照的原子持久化
 └── types.ts       # 公共类型与常量定义
 tests/
-└── scorer.test.ts # 单元测试（动态扫描、KV Cache 保护、难题升档、5h/7d 额度、网关解析）
+├── scorer.test.ts     # 单元测试（动态扫描、计费方式、KV Cache 保护、难题升档、5h/7d 额度、网关解析）
+├── classifier.test.ts # 任务继承与升降档
+├── decisions.test.ts  # 决策日志读写与汇总
+└── index.test.ts      # 在临时 HOME 中用模拟 OMP 跑完整钩子流程
 ```
 
 运行测试（直接复用 OMP 内置的 Bun）：

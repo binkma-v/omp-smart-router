@@ -34,8 +34,10 @@ On every turn (`before_agent_start`):
 3. **Expected cost**. The router estimates the loss from failure alongside resource costs. Success estimates use model capability priors, with higher penalties for demanding work. They are uncalibrated. Resource terms include
    - **Cold re-prefill penalty** (token cost + prefill latency when switching models)
    - **Generated output + hidden thinking tokens** (scaled by effort level)
-   - **Expected latency** (using **online EMA measured `tok/s`** from your own network/gateway)
+   - **Expected latency** (using **online EMA measured `tok/s`** from your own network/gateway). Its weight falls with difficulty, ×1, 0.8, 0.5, 0.25 and 0.15 for `d1…d5`: on hard work a wrong answer costs more than a wait.
    - **Quota scarcity × live 5h/7d pressure**
+
+   Providers in `subscriptionProviders` are billed by plan quota, so their API list prices are ignored and tokens cost quota weight × live quota pressure. Other paid providers keep list prices; free models carry no token cost.
 
 ### 2. Token-Saving KV-Cache Protection on Model Switches
 Switching models mid-session invalidates the previous provider's prompt KV cache and forces a full re-prefill of the entire conversation history.
@@ -114,6 +116,7 @@ Inside `omp`:
 | `/router quota` | Force-refresh and display 5h / 7d / monthly usage and computed pressure multipliers |
 | `/router models` | Table of all discovered models with `INT` and its source, live EMA `TPS`, quota weight, and `Q-PRES` |
 | `/router dryrun <prompt>` | Simulate routing for `<prompt>` at current context size without sending it |
+| `/router log [days]` | Summarize the decision log (default 7 days): difficulty mix, chosen models, switches, classifier latency, changes made outside the router, escalations and how tasks ended |
 | `/router scan` | Immediately rescan available & promotional free models + quotas |
 | `/router pin` / `/router unpin` | Lock or unlock the model for the current session |
 | `/router on` / `/router off` | Enable or disable automatic routing globally |
@@ -129,6 +132,8 @@ Optional config file at `~/.omp/agent/smart-router.json` (auto-created when togg
   "enabled": true,
   "lowUsageHours": { "timeZone": "America/Los_Angeles", "startHour": 0, "endHour": 7, "weight": 0.2 },
   "allowedProviders": ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"],
+  "subscriptionProviders": ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"],
+  "decisionLog": true,
   "cacheKeepContextTokens": 16000,
   "switchHysteresis": 0.14,
   "weights": {
@@ -148,6 +153,7 @@ Optional config file at `~/.omp/agent/smart-router.json` (auto-created when togg
 Runtime state files (local only, `0600` permissions):
 - `~/.omp/agent/smart-router-telemetry.json` — live EMA `tok/s` & error backoff
 - `~/.omp/agent/smart-router-quota.json` — cached 5h/7d quota snapshot
+- `~/.omp/agent/smart-router-decisions.jsonl` — decision log: every route (with the first 120 characters of the prompt), mid-task escalation, failover and task ending, plus model or effort changes made outside the router. Rotates to `.1` past 5 MB. Set `"decisionLog": false` to turn it off.
 
 ---
 
@@ -158,12 +164,16 @@ src/
 ├── index.ts       # OMP lifecycle hooks & /router slash command
 ├── catalog.ts     # Dynamic model scanner, free/promo detection, OMP intelligence and throughput
 ├── classifier.ts  # 0-token heuristic fast path + low-token disableReasoning classifier
+├── decisions.ts   # Local decision log and the /router log summary
 ├── quota.ts       # Gateway /v1/usage & omp usage fetcher + 5h/7d pacing math
 ├── scorer.ts      # Pure 2D (model, effort) & KV-cache prefill cost decision engine
 ├── storage.ts     # Atomic JSON persistence for config, telemetry, and quota cache
 └── types.ts       # Shared types & constants
 tests/
-└── scorer.test.ts # Unit tests (catalog, KV-cache keep, escalation, 5h/7d quotas, gateway parsing)
+├── scorer.test.ts     # Unit tests (catalog, billing, KV-cache keep, escalation, 5h/7d quotas, gateway parsing)
+├── classifier.test.ts # Task continuity and step-down
+├── decisions.test.ts  # Decision log read/write and summary
+└── index.test.ts      # Full hook flow against a mock OMP in a throwaway HOME
 ```
 
 Run tests with OMP's bundled Bun runtime:

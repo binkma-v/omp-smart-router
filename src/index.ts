@@ -2,6 +2,15 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { scanAvailableModels, updateQuotaPressure } from "./catalog.ts";
 import { classifyPrompt, type PreviousTask } from "./classifier.ts";
+import {
+	appendDecision,
+	type DecisionRecord,
+	describeCandidate,
+	formatDecisionLog,
+	overrideDirection,
+	readDecisions,
+	routeRecord,
+} from "./decisions.ts";
 import { fetchQuotaSnapshot, formatQuotaReport, trackQuotaUsage } from "./quota.ts";
 import { chooseRoute, evaluateMidTaskEscalation } from "./scorer.ts";
 import {
@@ -113,6 +122,23 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	let turnStartedAt: number | undefined;
 	let turnModelKey: string | undefined;
 	const pinnedSessions = new Set<string>();
+	// What the router last put in place, to notice changes made outside it (usually /model).
+	let lastApplied: { session: string; model?: string; effort?: string } | undefined;
+
+	const activeSetting = (ctx: ExtensionContext) => ({
+		model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+		effort: ctx.model?.reasoning ? String(pi.getThinkingLevel()) : undefined,
+	});
+	const noteApplied = (ctx: ExtensionContext, chosen: { modelKey: string; model: { reasoning?: boolean } }) => {
+		lastApplied = {
+			session: ctx.sessionManager.getSessionId(),
+			model: chosen.modelKey,
+			effort: chosen.model.reasoning ? String(pi.getThinkingLevel()) : undefined,
+		};
+	};
+	const log = (record: DecisionRecord) => {
+		if (config.decisionLog) appendDecision(record);
+	};
 
 	const triggerQuotaRefresh = (): Promise<void> => {
 		if (quotaRefreshInFlight) return quotaRefreshInFlight;
@@ -224,6 +250,13 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			return;
 		}
 
+		const before = activeSetting(ctx);
+		if (lastApplied?.session === sessionId && (lastApplied.model !== before.model ||
+			(lastApplied.effort !== undefined && before.effort !== undefined && lastApplied.effort !== before.effort))) {
+			const { session: _, ...from } = lastApplied;
+			log({ t: "override", session: sessionId, from, to: before, direction: overrideDirection(catalog, from, before) });
+		}
+
 		const decision = await routePrompt(event.prompt, Boolean(event.images?.length), ctx);
 		if (!decision) return;
 		const { classification, contextTokens } = decision;
@@ -231,6 +264,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		if (decision.switchedModel) {
 			const ok = await pi.setModel(decision.chosen.model);
 			if (!ok) {
+				log(routeRecord(sessionId, event.prompt, decision, before, false));
 				updateStatus(ctx, `router: switch failed -> stayed on ${ctx.model?.id ?? "current"}`);
 				return;
 			}
@@ -239,6 +273,8 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		if (decision.chosen.model.reasoning) {
 			pi.setThinkingLevel(decision.chosen.effort);
 		}
+		noteApplied(ctx, decision.chosen);
+		log(routeRecord(sessionId, event.prompt, decision, before, true));
 
 		lastDecision = decision;
 		taskState = {
@@ -270,6 +306,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		if (msg.role !== "assistant") return;
 
 		const assistant = msg as AssistantMessage;
+		if (taskState?.active) taskState.lastStopReason = assistant.stopReason;
 		const key =
 			turnModelKey ??
 			(assistant.provider && assistant.model ? `${assistant.provider}/${assistant.model}` : undefined);
@@ -336,6 +373,11 @@ export default function smartRouter(pi: ExtensionAPI): void {
 					if (fallback.chosen.model.reasoning) {
 						pi.setThinkingLevel(fallback.chosen.effort);
 					}
+					noteApplied(ctx, fallback.chosen);
+					log({
+						t: "recover", session: ctx.sessionManager.getSessionId(), from: key,
+						to: describeCandidate(fallback.chosen), reason: quarantineReason,
+					});
 					updateStatus(ctx, `router: recovered -> ${fallback.chosen.model.id}:${fallback.chosen.effort}`);
 				}
 				if (ctx.hasUI) {
@@ -423,6 +465,11 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			pi.setThinkingLevel(escalatedDecision.chosen.effort);
 		}
 
+		log({
+			t: "escalate", session: ctx.sessionManager.getSessionId(), trigger: signal.trigger, detail: signal.detail,
+			ctx: contextTokens, changed, from: currentModelKey, to: describeCandidate(escalatedDecision.chosen),
+		});
+		if (changed) noteApplied(ctx, escalatedDecision.chosen);
 		taskState.currentDifficulty = signal.nextDifficulty;
 		taskState.taskDifficulty = escalatedDecision.classification.taskDifficulty;
 		taskState.consecutiveToolErrors = 0;
@@ -448,6 +495,18 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	pi.on("agent_end", async (_event, ctx) => {
 		if ((ctx.mode as string) === "subagent" || !taskState?.active || !lastDecision) return;
 		taskState.active = false;
+		log({
+			t: "outcome",
+			session: ctx.sessionManager.getSessionId(),
+			...activeSetting(ctx),
+			d: taskState.currentDifficulty,
+			toolTurns: taskState.toolTurns,
+			failedTurns: taskState.failedTurns ?? 0,
+			escalations: taskState.escalations,
+			verificationFailed: Boolean(taskState.verificationFailed),
+			stop: taskState.lastStopReason,
+			ms: taskState.startedAt ? Date.now() - taskState.startedAt : undefined,
+		});
 		const leafId = ctx.sessionManager.getLeafId();
 		if (leafId) {
 			previousTasks.push({
@@ -462,7 +521,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("router", {
-		description: "Smart model router: /router [status|quota|on|off|pin|unpin|scan|models|dryrun <prompt>]",
+		description: "Smart model router: /router [status|quota|on|off|pin|unpin|scan|models|log [days]|dryrun <prompt>]",
 		handler: async (args, ctx) => {
 			const trimmed = args.trim();
 			const [sub = "status", ...rest] = trimmed.split(/\s+/);
@@ -515,6 +574,12 @@ export default function smartRouter(pi: ExtensionAPI): void {
 					`Scanned ${scanned.length} models across ${config.allowedProviders.length} providers. Free/promo (${freeKeys.length}): ${freeKeys.join(", ") || "none"}`,
 					"info",
 				);
+				return;
+			}
+
+			if (cmd === "log") {
+				const days = Math.max(1, Math.round(Number(rest[0])) || 7);
+				ctx.ui.notify(formatDecisionLog(readDecisions(Date.now() - days * 86_400_000), days), "info");
 				return;
 			}
 

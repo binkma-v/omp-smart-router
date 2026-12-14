@@ -248,6 +248,45 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(route(["low", "high"], false)).toBe("high");
 	});
 
+	test("list prices only count for metered providers; subscription tokens are paid in quota", () => {
+		const route = (output: number, config = DEFAULT_CONFIG) => chooseRoute({
+			catalog: scanAvailableModels([fakeModel("anthropic", "claude-opus-5-5", { int: 59.1, input: output / 5, output })], config, {}),
+			classification: hardResearchTurn, contextTokens: 20_000, config,
+		})!.chosen;
+		expect(route(20)).toMatchObject({ billing: "subscription", estimatedTokenCost: 0 });
+		expect(route(200).totalScore).toBe(route(20).totalScore);
+		const metered = { ...DEFAULT_CONFIG, subscriptionProviders: [] };
+		expect(route(20, metered).billing).toBe("metered");
+		expect(route(200, metered).totalScore).toBeGreaterThan(route(20, metered).totalScore);
+	});
+
+	test("subscription token cost scales with live quota pressure and output size", () => {
+		const catalog = scanAvailableModels([fakeModel("anthropic", "claude-opus-5-5", { int: 59.1 })], DEFAULT_CONFIG, {});
+		const score = (pressure: number, classification: Classification) => {
+			catalog[0]!.quotaPressure = pressure;
+			return chooseRoute({ catalog, classification, contextTokens: 0, config: DEFAULT_CONFIG })!.chosen.totalScore;
+		};
+		const short = { ...hardResearchTurn, outputScale: "s" as const, expectedOutputTokens: 220 };
+		const shortDelta = score(2, short) - score(1, short);
+		const longDelta = score(2, hardResearchTurn) - score(1, hardResearchTurn);
+		expect(shortDelta).toBeGreaterThan(0);
+		expect(longDelta).toBeGreaterThan(shortDelta);
+	});
+
+	test("waiting longer for a stronger model is acceptable on hard turns but not easy ones", () => {
+		const catalog = scanAvailableModels([
+			fakeModel("anthropic", "quick", { int: 60, tps: 300 }),
+			fakeModel("anthropic", "deep", { int: 72, tps: 30 }),
+		], DEFAULT_CONFIG, {});
+		const demand = { reasoning: 0.9, novelty: 0.8, complexity: 0.9, uncertainty: 0.7, execution: 0.1, confidence: 0.9 };
+		const pick = (difficulty: 1 | 5) => chooseRoute({
+			catalog, contextTokens: 0, config: DEFAULT_CONFIG,
+			classification: difficulty === 5 ? { ...hardResearchTurn, demand } : { ...easyTurn, difficulty },
+		})!.chosen.modelKey;
+		expect(pick(1)).toBe("anthropic/quick");
+		expect(pick(5)).toBe("anthropic/deep");
+	});
+
 	test("excludes contributor training-opt-in models by default and filters embeddings", () => {
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
 		const keys = catalog.map((m) => m.key);

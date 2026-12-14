@@ -7,10 +7,13 @@ const AGENT_DIR = path.join(os.homedir(), ".omp", "agent");
 export const CONFIG_PATH = path.join(AGENT_DIR, "smart-router.json");
 export const TELEMETRY_PATH = path.join(AGENT_DIR, "smart-router-telemetry.json");
 export const QUOTA_PATH = path.join(AGENT_DIR, "smart-router-quota.json");
+export const DECISION_LOG_PATH = path.join(AGENT_DIR, "smart-router-decisions.jsonl");
 
 export const DEFAULT_CONFIG: RouterConfig = {
 	enabled: true,
 	allowedProviders: ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"],
+	subscriptionProviders: ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"],
+	decisionLog: true,
 	scanIntervalMs: 10 * 60 * 1000, // rescan available & promotional free models every 10 min
 	quotaRefreshIntervalMs: 3 * 60 * 1000, // refresh 5h/7d usage windows every 3 min in background
 	classifierTimeoutMs: 4500,
@@ -70,6 +73,9 @@ export function loadConfig(): RouterConfig {
 		allowedProviders: Array.isArray(raw.allowedProviders)
 			? raw.allowedProviders
 			: DEFAULT_CONFIG.allowedProviders,
+		subscriptionProviders: Array.isArray(raw.subscriptionProviders)
+			? raw.subscriptionProviders
+			: DEFAULT_CONFIG.subscriptionProviders,
 		classifierModels: Array.isArray(raw.classifierModels)
 			? raw.classifierModels
 			: DEFAULT_CONFIG.classifierModels,

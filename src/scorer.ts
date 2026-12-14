@@ -1,4 +1,5 @@
 import {
+	type Billing,
 	type CandidateEvaluation,
 	type Classification,
 	DIFFICULTY_MIN_INTELLIGENCE,
@@ -7,6 +8,7 @@ import {
 	EFFORT_LEVELS,
 	type EffortLevel,
 	type EscalationSignal,
+	LATENCY_WEIGHT_BY_DIFFICULTY,
 	type MidTaskEscalationConfig,
 	type MidTaskState,
 	type RouteDecision,
@@ -60,9 +62,15 @@ function evaluateCandidate(
 	const prefillLatencySec =
 		estimatedPrefillTokens > 0 ? estimatedPrefillTokens / item.profile.prefillTps : 0;
 
-	const inputPricePerM = item.model.cost?.input ?? 0;
-	const cacheWritePricePerM = item.model.cost?.cacheWrite || inputPricePerM;
-	const outputPricePerM = item.model.cost?.output ?? 0;
+	// Plan-quota providers have no marginal dollar cost; their list prices would only
+	// double-count what quota pressure already charges.
+	const billing: Billing = item.isFree
+		? "free"
+		: config.subscriptionProviders.includes(item.model.provider) ? "subscription" : "metered";
+	const metered = billing === "metered";
+	const inputPricePerM = metered ? (item.model.cost?.input ?? 0) : 0;
+	const cacheWritePricePerM = metered ? (item.model.cost?.cacheWrite || inputPricePerM) : 0;
+	const outputPricePerM = metered ? (item.model.cost?.output ?? 0) : 0;
 
 	const prefillCostUsd = (estimatedPrefillTokens / 1_000_000) * cacheWritePricePerM;
 
@@ -87,22 +95,27 @@ function evaluateCandidate(
 		(classification.expectedOutputTokens + latencyThinkingTokens) / Math.max(10, item.effectiveTps);
 
 	// 3. Normalized cost components so latency, prefill waste, output tokens, and 5h/7d quota are comparable.
-	const prefillPenalty =
-		estimatedPrefillTokens === 0
-			? 0
-			: (estimatedPrefillTokens / 12_000) * (item.isFree ? 0.45 : 1.0 + inputPricePerM * 0.25);
+	// Apply live 5h/7d quota pressure (free models stay immune unless the account itself is exhausted).
+	const effectiveQuotaPressure = item.isFree && !item.quotaExhausted ? 1.0 : item.quotaPressure;
+	const exhaustedPenalty = item.quotaExhausted ? 25 : 0;
+	// Subscription tokens are paid in quota: scarcer models and tighter windows cost more per token.
+	const quotaPerToken = item.profile.quotaWeight * effectiveQuotaPressure;
 
-	const outputPenalty =
-		item.isFree ? 0 : (totalGeneratedTokens / 2000) * (0.35 + outputPricePerM * 0.06);
+	const prefillRate = billing === "free" ? 0.45
+		: metered ? 1.0 + inputPricePerM * 0.25
+		: 1.0 + quotaPerToken * 0.25;
+	const prefillPenalty = (estimatedPrefillTokens / 12_000) * prefillRate;
+
+	const outputRate = billing === "free" ? 0
+		: metered ? 0.35 + outputPricePerM * 0.06
+		: 0.35 * quotaPerToken;
+	const outputPenalty = (totalGeneratedTokens / 2000) * outputRate;
 
 	const longContextStayDiscount =
 		isSameModel && contextTokens >= config.cacheKeepContextTokens ? 0.55 : 1.0;
 
-	// Apply live 5h/7d quota pressure (free models stay immune unless the account itself is exhausted).
-	const effectiveQuotaPressure = item.isFree && !item.quotaExhausted ? 1.0 : item.quotaPressure;
-	const exhaustedPenalty = item.quotaExhausted ? 25 : 0;
-
-	const latencyTerm = (estimatedLatencySec / 10) * config.weights.latency;
+	const latencyTerm = (estimatedLatencySec / 10) * config.weights.latency *
+		LATENCY_WEIGHT_BY_DIFFICULTY[classification.difficulty];
 	const prefillTerm = prefillPenalty * config.weights.prefillToken;
 	const outputTerm = outputPenalty * config.weights.outputToken;
 	const quotaTerm =
@@ -139,6 +152,7 @@ function evaluateCandidate(
 		effort,
 		tier: item.profile.tier,
 		isFree: item.isFree,
+		billing,
 		isSameModel,
 		intelligence,
 		intelligenceSource: explicit ? "override" : item.intelligenceSource,
