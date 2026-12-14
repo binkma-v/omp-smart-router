@@ -320,6 +320,11 @@ export function scanAvailableModels(
 		quotaSnapshot?.gatewayModelIds && quotaSnapshot.gatewayModelIds.length > 0
 			? new Set(quotaSnapshot.gatewayModelIds)
 			: undefined;
+	// Only providers the gateway actually serves are checked against its list; a provider configured
+	// directly on this machine (e.g. its own API key) is not stale just because the gateway lacks it.
+	const gatewayProviders = gatewayModels
+		? new Set([...gatewayModels].map((id) => id.slice(0, id.indexOf("/"))))
+		: undefined;
 
 	for (const model of models) {
 		if (!allowed.has(model.provider)) continue;
@@ -330,7 +335,7 @@ export function scanAvailableModels(
 		seen.add(key);
 
 		// When connected via auth-gateway, skip stale bundled models not actually served by the gateway.
-		if (gatewayModels && !gatewayModels.has(key)) continue;
+		if (gatewayModels && gatewayProviders?.has(model.provider) && !gatewayModels.has(key)) continue;
 		if (config.modelOverrides[key]?.disabled) continue;
 
 		if (!config.allowTrainingModels && TRAINING_OPT_IN_PATTERN.test(model.id)) continue;
@@ -338,7 +343,7 @@ export function scanAvailableModels(
 		const stats = telemetry[key];
 		if (stats?.blockedUntil && stats.blockedUntil > now) continue;
 
-		const free = isFreeModel(model);
+		const free = config.modelOverrides[key]?.free ?? isFreeModel(model);
 		const profile = resolveProfile(model, free, config);
 		const nativeInt = typeof model.int === "number" && Number.isFinite(model.int) && model.int >= 0
 			? model.int : undefined;

@@ -462,13 +462,43 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		const snapshot: QuotaSnapshot = {
 			updatedAt: now,
 			providers: {},
-			gatewayModelIds: ["opencode-go/muse-ember-1.1-free", "antigravity-cli/gemini-4-neon"],
+			gatewayModelIds: [
+				"opencode-go/muse-ember-1.1-free",
+				"antigravity-cli/gemini-4-neon",
+				"anthropic/claude-opus-5-5",
+				"openai-codex/gpt-6.2-sol",
+			],
 		};
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {}, snapshot, now);
 		expect(catalog.map((m) => m.key).sort()).toEqual([
+			"anthropic/claude-opus-5-5",
 			"antigravity-cli/gemini-4-neon",
+			"openai-codex/gpt-6.2-sol",
 			"opencode-go/muse-ember-1.1-free",
 		]);
+	});
+
+	test("keeps models of a provider configured directly, outside the auth-gateway", () => {
+		const now = Date.now();
+		const snapshot: QuotaSnapshot = {
+			updatedAt: now,
+			providers: {},
+			gatewayModelIds: ["anthropic/claude-opus-5-5", "opencode-go/muse-ember-1.1-free", "antigravity-cli/gemini-4-hydrogen"],
+		};
+		const direct = fakeModel("meta", "muse-ember-1.1", { int: 40.8, input: 0.07, output: 0.35 });
+		const config = { ...DEFAULT_CONFIG, allowedProviders: [...DEFAULT_CONFIG.allowedProviders, "meta"] };
+		const keys = scanAvailableModels([...SAMPLE_MODELS, direct], config, {}, snapshot, now).map((m) => m.key);
+		expect(keys).toContain("meta/muse-ember-1.1");
+		expect(keys).toContain("anthropic/claude-opus-5-5");
+		expect(keys).not.toContain("antigravity-cli/gemini-4-neon"); // still dropped: gateway serves antigravity-cli without it
+	});
+
+	test("a free override makes a priced promo model count as free", () => {
+		const promo = fakeModel("meta", "muse-ember-1.1", { int: 40.8, input: 0.07, output: 0.35 });
+		const base = { ...DEFAULT_CONFIG, allowedProviders: ["meta"] };
+		expect(scanAvailableModels([promo], base, {})[0]!.isFree).toBe(false);
+		const config = { ...base, modelOverrides: { "meta/muse-ember-1.1": { free: true } } };
+		expect(scanAvailableModels([promo], config, {})[0]!.isFree).toBe(true);
 	});
 
 	const quiet = { timeZone: "America/Los_Angeles", startHour: 0, endHour: 7, weight: 0.2 };

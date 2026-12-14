@@ -200,6 +200,8 @@ export interface ModelOverride {
 	baseTps?: number;
 	quotaWeight?: number;
 	disabled?: boolean;
+	/** Treat as free, e.g. during a time-limited promo that the model's list price does not show. */
+	free?: boolean;
 }
 
 export type EscalationTrigger = "step_overflow" | "tool_errors" | "context_growth" | "verification_failed";
