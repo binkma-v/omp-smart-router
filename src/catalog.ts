@@ -21,16 +21,12 @@ const TRAINING_OPT_IN_PATTERN = /(^|[-_/])contributor($|[-_/])/i;
 const FREE_NAME_PATTERN = /(^|[-_/])free($|[-_/])/i;
 const ERROR_BACKOFF_WINDOW_MS = 10 * 60 * 1000;
 
-/**
- * Calibrated 2D (model, thinking_effort) priors for the 4 configured providers.
- * Any newly discovered model falls back to cost/tier heuristics and can be overridden in smart-router.json.
- */
+// Latency and quota defaults for models without observed throughput.
 const PROFILE_RULES: readonly ProfileRule[] = [
 	// --- Frontier / Heavy Reasoning ---
 	{
 		match: /claude-(mythos|fable)-5/i,
 		profile: {
-			intelligence: { low: 82, medium: 88, high: 94, xhigh: 98, max: 99 },
 			baseTps: 45,
 			baseTtftMs: 1800,
 			prefillTps: 28_000,
@@ -41,7 +37,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /claude-opus-5/i,
 		profile: {
-			intelligence: { low: 80, medium: 87, high: 93, xhigh: 96, max: 98 },
 			baseTps: 55,
 			baseTtftMs: 1500,
 			prefillTps: 32_000,
@@ -52,7 +47,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /claude-opus-4/i,
 		profile: {
-			intelligence: { low: 76, medium: 83, high: 89, xhigh: 92, max: 94 },
 			baseTps: 55,
 			baseTtftMs: 1500,
 			prefillTps: 30_000,
@@ -63,7 +57,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gpt-6-astra/i,
 		profile: {
-			intelligence: { low: 82, medium: 89, high: 95, xhigh: 98, max: 99 },
 			baseTps: 48,
 			baseTtftMs: 1900,
 			prefillTps: 30_000,
@@ -74,7 +67,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gemini-4-(argon|carbon)/i,
 		profile: {
-			intelligence: { low: 79, medium: 86, high: 92, xhigh: 96, max: 98 },
 			baseTps: 75,
 			baseTtftMs: 1300,
 			prefillTps: 45_000,
@@ -85,7 +77,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gemini-4-neon/i,
 		profile: {
-			intelligence: { low: 77, medium: 85, high: 91, xhigh: 95, max: 97 },
 			baseTps: 90,
 			baseTtftMs: 1100,
 			prefillTps: 50_000,
@@ -96,7 +87,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gpt-6\.2-sol/i,
 		profile: {
-			intelligence: { low: 76, medium: 84, high: 90, xhigh: 94, max: 96 },
 			baseTps: 85,
 			baseTtftMs: 1200,
 			prefillTps: 45_000,
@@ -109,7 +99,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /claude-sonnet-5/i,
 		profile: {
-			intelligence: { low: 74, medium: 81, high: 87, xhigh: 90, max: 92 },
 			baseTps: 85,
 			baseTtftMs: 1100,
 			prefillTps: 42_000,
@@ -120,7 +109,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gpt-6(\.1)?-sol/i,
 		profile: {
-			intelligence: { low: 73, medium: 80, high: 86, xhigh: 90, max: 92 },
 			baseTps: 90,
 			baseTtftMs: 1100,
 			prefillTps: 45_000,
@@ -131,7 +119,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gemini-4-hydrogen/i,
 		profile: {
-			intelligence: { low: 71, medium: 78, high: 84, xhigh: 88, max: 90 },
 			baseTps: 115,
 			baseTtftMs: 900,
 			prefillTps: 60_000,
@@ -142,7 +129,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gpt-6\.1-terra/i,
 		profile: {
-			intelligence: { low: 68, medium: 75, high: 81, xhigh: 85, max: 87 },
 			baseTps: 120,
 			baseTtftMs: 850,
 			prefillTps: 55_000,
@@ -153,7 +139,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /kimi-k3|grok-4\.7/i,
 		profile: {
-			intelligence: { low: 70, medium: 77, high: 83, xhigh: 87, max: 89 },
 			baseTps: 90,
 			baseTtftMs: 1100,
 			prefillTps: 40_000,
@@ -166,7 +151,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gemini-3\.8-flash/i,
 		profile: {
-			intelligence: { low: 63, medium: 71, high: 77, xhigh: 81, max: 83 },
 			baseTps: 150,
 			baseTtftMs: 650,
 			prefillTps: 75_000,
@@ -177,7 +161,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /claude-haiku/i,
 		profile: {
-			intelligence: { low: 62, medium: 69, high: 75, xhigh: 78, max: 80 },
 			baseTps: 140,
 			baseTtftMs: 700,
 			prefillTps: 65_000,
@@ -188,7 +171,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /gpt-oss-120b/i,
 		profile: {
-			intelligence: { low: 58, medium: 64, high: 68, xhigh: 70, max: 70 },
 			baseTps: 160,
 			baseTtftMs: 600,
 			prefillTps: 70_000,
@@ -199,7 +181,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /step-5/i,
 		profile: {
-			intelligence: { low: 64, medium: 71, high: 76, xhigh: 80, max: 82 },
 			baseTps: 110,
 			baseTtftMs: 900,
 			prefillTps: 50_000,
@@ -210,7 +191,6 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 	{
 		match: /muse-spark/i,
 		profile: {
-			intelligence: { low: 62, medium: 69, high: 75, xhigh: 79, max: 81 },
 			baseTps: 125,
 			baseTtftMs: 800,
 			prefillTps: 60_000,
@@ -219,22 +199,9 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 		},
 	},
 
-	// --- Peer Free / Promotional Models (equal neutral priors; capped below d3 so paid workhorses handle moderate+ tasks) ---
-	{
-		match: /muse-ember|subq-savant|beam-contributor|iceman-contributor/i,
-		profile: {
-			intelligence: { low: 52, medium: 58, high: 63, xhigh: 66, max: 68 },
-			baseTps: 120,
-			baseTtftMs: 800,
-			prefillTps: 58_000,
-			quotaWeight: 0.05,
-			tier: "free",
-		},
-	},
 	{
 		match: /llama|meta/i,
 		profile: {
-			intelligence: { low: 58, medium: 65, high: 71, xhigh: 74, max: 76 },
 			baseTps: 135,
 			baseTtftMs: 750,
 			prefillTps: 65_000,
@@ -271,7 +238,6 @@ function resolveSupportedEfforts(model: Model<Api>): EffortLevel[] {
 function inferFallbackProfile(model: Model<Api>, free: boolean): ModelProfile {
 	if (free) {
 		return {
-			intelligence: { low: 51, medium: 57, high: 62, xhigh: 65, max: 67 },
 			baseTps: 120,
 			baseTtftMs: 800,
 			prefillTps: 58_000,
@@ -283,7 +249,6 @@ function inferFallbackProfile(model: Model<Api>, free: boolean): ModelProfile {
 	const inputPrice = model.cost?.input ?? 2;
 	if (inputPrice >= 4) {
 		return {
-			intelligence: { low: 76, medium: 83, high: 89, xhigh: 93, max: 95 },
 			baseTps: 60,
 			baseTtftMs: 1400,
 			prefillTps: 35_000,
@@ -293,7 +258,6 @@ function inferFallbackProfile(model: Model<Api>, free: boolean): ModelProfile {
 	}
 	if (inputPrice >= 1.5) {
 		return {
-			intelligence: { low: 70, medium: 77, high: 83, xhigh: 87, max: 89 },
 			baseTps: 85,
 			baseTtftMs: 1100,
 			prefillTps: 45_000,
@@ -302,7 +266,6 @@ function inferFallbackProfile(model: Model<Api>, free: boolean): ModelProfile {
 		};
 	}
 	return {
-		intelligence: { low: 60, medium: 67, high: 73, xhigh: 77, max: 79 },
 		baseTps: 130,
 		baseTtftMs: 750,
 		prefillTps: 60_000,
@@ -321,20 +284,18 @@ function resolveProfile(model: Model<Api>, free: boolean, config: RouterConfig):
 		base.quotaWeight = Math.min(base.quotaWeight, 0.05);
 	}
 
+	if (typeof model.tps === "number" && Number.isFinite(model.tps) && model.tps > 0) base.baseTps = model.tps;
 	const override = config.modelOverrides[key];
 	if (override) {
-		if (override.intelligence) {
-			for (const effort of Object.keys(override.intelligence) as EffortLevel[]) {
-				const val = override.intelligence[effort];
-				if (typeof val === "number") base.intelligence[effort] = val;
-			}
-		}
 		if (typeof override.baseTps === "number") base.baseTps = override.baseTps;
 		if (typeof override.quotaWeight === "number") base.quotaWeight = override.quotaWeight;
 	}
 
 	return base;
 }
+
+// Fallback only for models missing a native OMP score.
+const ESTIMATED_INT = { free: 30, fast: 30, balanced: 42, frontier: 53 };
 
 function computeRecentErrorPenalty(entry: TelemetryStore[string] | undefined, now: number): number {
 	if (!entry || entry.consecutiveErrors <= 0 || !entry.lastErrorAt) return 0;
@@ -360,17 +321,6 @@ export function scanAvailableModels(
 			? new Set(quotaSnapshot.gatewayModelIds)
 			: undefined;
 
-	const liveQuotaByProvider = new Map<string, { pressure: number; exhausted: boolean }>();
-	if (quotaSnapshot) {
-		for (const [provider, raw] of Object.entries(quotaSnapshot.providers)) {
-			const fresh = computeProviderQuotaState(provider, raw.windows, raw.fetchedAt, now);
-			liveQuotaByProvider.set(provider, {
-				pressure: fresh.pressureMultiplier,
-				exhausted: fresh.exhausted,
-			});
-		}
-	}
-
 	for (const model of models) {
 		if (!allowed.has(model.provider)) continue;
 		if (!isChatEligibleModel(model)) continue;
@@ -390,7 +340,8 @@ export function scanAvailableModels(
 
 		const free = isFreeModel(model);
 		const profile = resolveProfile(model, free, config);
-
+		const nativeInt = typeof model.int === "number" && Number.isFinite(model.int) && model.int >= 0
+			? model.int : undefined;
 
 		const trust = stats ? Math.min(1, stats.samples / 5) : 0;
 		const effectiveTps = stats
@@ -400,10 +351,10 @@ export function scanAvailableModels(
 			? profile.baseTtftMs * (1 - trust) + stats.emaTtftMs * trust
 			: profile.baseTtftMs;
 
-		const quota = liveQuotaByProvider.get(model.provider);
-
 		discovered.push({
 			key,
+			intelligence: nativeInt ?? ESTIMATED_INT[profile.tier],
+			intelligenceSource: nativeInt === undefined ? "estimate" : "omp",
 			model,
 			isFree: free,
 			supportedEfforts: resolveSupportedEfforts(model),
@@ -412,10 +363,28 @@ export function scanAvailableModels(
 			effectiveTps,
 			effectiveTtftMs,
 			recentErrorPenalty: computeRecentErrorPenalty(stats, now),
-			quotaPressure: quota ? quota.pressure : 1.0,
-			quotaExhausted: quota ? quota.exhausted : false,
+			quotaPressure: 1,
+			quotaExhausted: false,
 		});
 	}
 
+	if (quotaSnapshot) updateQuotaPressure(discovered, config, quotaSnapshot, now);
 	return discovered;
+}
+
+export function updateQuotaPressure(
+	models: DiscoveredModel[],
+	config: RouterConfig,
+	snapshot: QuotaSnapshot,
+	now: number,
+): void {
+	const states = new Map(Object.entries(snapshot.providers).map(([provider, raw]) => [
+		provider,
+		computeProviderQuotaState(provider, raw.windows, raw.fetchedAt, now, config.lowUsageHours),
+	] as const));
+	for (const item of models) {
+		const state = states.get(item.model.provider);
+		item.quotaPressure = state?.pressureMultiplier ?? 1;
+		item.quotaExhausted = state?.exhausted ?? false;
+	}
 }

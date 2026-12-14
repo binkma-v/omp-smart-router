@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { scanAvailableModels } from "../src/catalog.ts";
-import { computeProviderQuotaState, detectGatewayEndpoint } from "../src/quota.ts";
+import { computeProviderQuotaState, detectGatewayEndpoint, trackQuotaUsage } from "../src/quota.ts";
 import { chooseRoute, evaluateMidTaskEscalation } from "../src/scorer.ts";
 import { DEFAULT_CONFIG } from "../src/storage.ts";
 import type { Classification, QuotaSnapshot, TelemetryStore } from "../src/types.ts";
@@ -13,6 +13,8 @@ function fakeModel(
 	provider: string,
 	id: string,
 	opts: {
+		int?: number;
+		tps?: number;
 		input?: number;
 		output?: number;
 		cacheWrite?: number;
@@ -23,6 +25,8 @@ function fakeModel(
 ): Model<Api> {
 	return {
 		id,
+		int: opts.int,
+		tps: opts.tps,
 		name: id,
 		api: "openai-completions",
 		provider,
@@ -43,6 +47,8 @@ function fakeModel(
 
 const SAMPLE_MODELS: Model<Api>[] = [
 	fakeModel("opencode-go", "muse-ember-1.1-free", {
+		int: 40.8,
+		tps: 275.9,
 		input: 0,
 		output: 0,
 		ctx: 262_144,
@@ -64,12 +70,13 @@ const SAMPLE_MODELS: Model<Api>[] = [
 	fakeModel("antigravity-cli", "gemini-3.8-flash", { input: 0.75, output: 3.75 }),
 	fakeModel("antigravity-cli", "gemini-4-hydrogen", { input: 1.5, output: 7.5 }),
 	fakeModel("antigravity-cli", "gemini-4-neon", {
+		int: 61.5,
 		input: 3,
 		output: 15,
 		efforts: ["low", "medium", "high", "xhigh", "max"],
 	}),
-	fakeModel("openai-codex", "gpt-6.2-sol", { input: 2, output: 10, ctx: 500_000 }),
-	fakeModel("anthropic", "claude-opus-5-5", { input: 4, output: 20, cacheWrite: 5 }),
+	fakeModel("openai-codex", "gpt-6.2-sol", { int: 57.3, input: 2, output: 10, ctx: 500_000 }),
+	fakeModel("anthropic", "claude-opus-5-5", { int: 59.1, input: 4, output: 20, cacheWrite: 5 }),
 ];
 
 const easyTurn: Classification = {
@@ -100,6 +107,69 @@ const hardResearchTurn: Classification = {
 };
 
 describe("omp-smart-router catalog, quota & scorer", () => {
+	test("a d3 reading task outgrows Muse on the third tool turn despite the warm cache", () => {
+		const state = {
+			active: true, initialDifficulty: 3, currentDifficulty: 3, kind: "research",
+			toolTurns: 0, consecutiveToolErrors: 0, escalations: 0, startContextTokens: 115_165,
+		} as const;
+		const assess = (toolTurns: number, contextTokens: number) =>
+			evaluateMidTaskEscalation({ ...state, toolTurns }, contextTokens, DEFAULT_CONFIG.midTaskEscalation);
+		expect(assess(1, 116_257)).toBeUndefined();
+		expect(assess(2, 117_915)).toBeUndefined();
+		const signal = assess(3, 130_352);
+		expect(signal).toMatchObject({ trigger: "context_growth", nextDifficulty: 4 });
+		const route = chooseRoute({
+			catalog: scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {}),
+			classification: { ...hardResearchTurn, difficulty: signal!.nextDifficulty, continued: true },
+			currentModelKey: "opencode-go/muse-ember-1.1-free",
+			currentEffort: "max",
+			contextTokens: 130_352,
+			config: DEFAULT_CONFIG,
+		});
+		expect(route?.switchedModel).toBe(true);
+		expect(route?.chosen.intelligence).toBeGreaterThanOrEqual(50);
+	});
+
+	test("OMP scores stay independent of effort, and live throughput replaces native TPS", () => {
+		const haiku = fakeModel("opencode-go", "claude-haiku-5-5", { int: 36.5, tps: 257 });
+		const models = [haiku, SAMPLE_MODELS[0]!];
+		const catalog = scanAvailableModels(models, DEFAULT_CONFIG, {});
+		expect(catalog[0]).toMatchObject({ intelligence: 36.5, intelligenceSource: "omp", effectiveTps: 257 });
+		expect(catalog[1]).toMatchObject({ intelligence: 40.8, intelligenceSource: "omp", effectiveTps: 275.9 });
+		const warmed = scanAvailableModels(models, DEFAULT_CONFIG, {
+			[catalog[1]!.key]: { samples: 5, emaTps: 60, emaTtftMs: 900, lastUsedAt: Date.now(), consecutiveErrors: 0 },
+		});
+		expect(warmed[1]!.effectiveTps).toBe(60);
+		for (const difficulty of [1, 2, 3] as const) {
+			const decision = chooseRoute({
+				catalog: warmed, classification: { ...easyTurn, difficulty }, currentModelKey: catalog[0]!.key,
+				contextTokens: 1_500, config: DEFAULT_CONFIG,
+			});
+			expect(decision?.chosen).toMatchObject({ isFree: true, intelligence: 40.8, effort: "max" });
+		}
+		const paid = chooseRoute({ catalog: [catalog[0]!], classification: easyTurn, contextTokens: 0, config: DEFAULT_CONFIG });
+		expect(paid?.alternatives.every((candidate) => candidate.intelligence === 36.5)).toBe(true);
+	});
+
+	test("a free model can qualify for d5 and a depleted one yields to a healthy alternative", () => {
+		const strong = fakeModel("opencode-go", "new-free", { int: 65, input: 0, output: 0 });
+		const catalog = scanAvailableModels([strong, fakeModel("anthropic", "other", { int: 59 })], DEFAULT_CONFIG, {});
+		const input = { catalog, classification: hardResearchTurn, contextTokens: 0, config: DEFAULT_CONFIG };
+		expect(chooseRoute(input)?.chosen.intelligence).toBe(65);
+		catalog[0]!.quotaExhausted = true;
+		expect(chooseRoute({ ...input, classification: easyTurn })?.chosen.isFree).toBe(false);
+	});
+
+	test("labels missing scores and honors per-effort overrides without changing the OMP catalog", () => {
+		const missing = fakeModel("opencode-go", "unknown-free", { int: NaN, tps: 0 });
+		const catalog = scanAvailableModels([missing, SAMPLE_MODELS[0]!], DEFAULT_CONFIG, {});
+		expect(catalog[0]!.intelligenceSource).toBe("estimate");
+		expect(catalog[0]!.effectiveTps).toBeGreaterThan(0);
+		const config = { ...DEFAULT_CONFIG, modelOverrides: { [catalog[1]!.key]: { intelligence: { max: 48 } } } };
+		const decision = chooseRoute({ catalog, classification: easyTurn, contextTokens: 0, config });
+		expect(decision?.chosen).toMatchObject({ intelligence: 48, intelligenceSource: "override" });
+		expect(catalog[1]!.intelligence).toBe(40.8);
+	});
 	test("holds a healthy model on the first easier turn, then allows a cheaper replacement", () => {
 		const input = {
 			catalog: scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {}),
@@ -231,7 +301,7 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(decision!.chosen.effort).toBe("xhigh");
 	});
 
-	test("uses paid workhorse (not free model) for moderate d3 coding/research turns", () => {
+	test("allows a qualifying free model on d3 work", () => {
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
 		const decision = chooseRoute({
 			catalog,
@@ -241,8 +311,8 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 			config: DEFAULT_CONFIG,
 		});
 		expect(decision).toBeDefined();
-		expect(decision!.chosen.isFree).toBe(false);
-		expect(decision!.chosen.intelligence).toBeGreaterThanOrEqual(76);
+		expect(decision!.chosen.isFree).toBe(true);
+		expect(decision!.chosen.intelligence).toBe(40.8);
 	});
 
 	test("preserves KV cache on long-context easy turn by downgrading thinking instead of switching", () => {
@@ -276,7 +346,7 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(decision).toBeDefined();
 		expect(decision!.switchedModel).toBe(true);
 		expect(decision!.chosen.tier).toBe("frontier");
-		expect(decision!.chosen.intelligence).toBeGreaterThanOrEqual(92);
+		expect(decision!.chosen.intelligence).toBeGreaterThanOrEqual(58);
 		expect(["high", "xhigh", "max"]).toContain(decision!.chosen.effort);
 	});
 
@@ -311,6 +381,66 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 			"antigravity-cli/gemini-4-neon",
 			"opencode-go/muse-ember-1.1-free",
 		]);
+	});
+
+	const quiet = { timeZone: "America/Los_Angeles", startHour: 0, endHour: 7, weight: 0.2 };
+	const reset = Date.parse("2026-12-15T15:00Z");
+	const week = { id: "7d", usedFraction: 0.75, durationMs: 7 * DAY_MS, resetsAt: reset };
+
+	test("counts every Pacific night at reduced demand, including short and long DST nights", () => {
+		for (const [date, hours, expected] of [
+			["2026-12-15T15:00Z", 40, 28.8], ["2026-12-15T15:00Z", 19, 13.4],
+			["2026-12-15T15:00Z", 7, 1.4], ["2026-03-08T14:00Z", 6, 1.2], ["2026-11-01T15:00Z", 8, 1.6],
+		] as const) {
+			const resetsAt = Date.parse(date);
+			const now = resetsAt - hours * HOUR_MS;
+			const state = computeProviderQuotaState("anthropic", [{ ...week, resetsAt }], now, now, quiet);
+			expect(state.summary).toContain(expected + "h equivalent");
+			expect(state.pressureMultiplier).toBeLessThan(1);
+		}
+	});
+
+	test("protects short windows, explicit limits and missing resets even near weekly renewal", () => {
+		const now = reset - 7 * HOUR_MS;
+		const short = { id: "5h", durationMs: 5 * HOUR_MS, resetsAt: now + 5 * HOUR_MS };
+		const pressure = (usedFraction: number) => computeProviderQuotaState("anthropic",
+			[week, { ...short, usedFraction }], now, now, quiet);
+		expect(pressure(0.91).pressureMultiplier).toBeGreaterThan(1);
+		expect(pressure(0.96).exhausted).toBe(true);
+		const blocked = [{ ...week, status: "rate_limited" }];
+		expect(computeProviderQuotaState("anthropic", blocked, now, now, quiet).exhausted).toBe(true);
+		expect(computeProviderQuotaState("anthropic", blocked, now, reset, quiet).exhausted).toBe(false);
+		expect(computeProviderQuotaState("anthropic", [{ ...week, resetsAt: undefined }], now, now, quiet)
+			.pressureMultiplier).toBeGreaterThanOrEqual(1);
+	});
+
+	test("equal usage and reset can yield different pressure by provider, without carrying history past reset", () => {
+		const now = reset - 19 * HOUR_MS;
+		function snapshot(at: number, a: number, b: number, resetsAt = reset) {
+			const state = (name: string, usedFraction: number) => computeProviderQuotaState(name,
+				[{ ...week, usedFraction, resetsAt }], at, at, quiet);
+			return { updatedAt: at, providers: { a: state("a", a), b: state("b", b) } };
+		}
+		const tracked = trackQuotaUsage(snapshot(now - 6 * HOUR_MS, 0.45, 0.74), snapshot(now, 0.75, 0.75), quiet);
+		const pressure = (id: string) => computeProviderQuotaState(id, tracked.providers[id]!.windows, now, now, quiet);
+		expect(pressure("a").pressureMultiplier).toBeGreaterThan(1);
+		expect(pressure("b").pressureMultiplier).toBeLessThan(1);
+		const fresh = trackQuotaUsage(tracked, snapshot(reset, 0.8, 0.8, reset + 7 * DAY_MS), quiet);
+		expect(fresh.providers.a!.windows[0]!.samples).toBeUndefined();
+	});
+
+	test("upgrade between equally rated models depends on remaining demand before reset", () => {
+		const config = { ...DEFAULT_CONFIG, lowUsageHours: quiet };
+		const models = ["antigravity-cli", "anthropic"].map(p => fakeModel(p, "claude-opus-5-5", { int: 60 }));
+		function upgrade(hours: number) {
+			const now = reset - hours * HOUR_MS;
+			const anthropic = computeProviderQuotaState("anthropic", [week], now, now);
+			const catalog = scanAvailableModels(models, config, {}, { updatedAt: now, providers: { anthropic } }, now);
+			return chooseRoute({ catalog, config, classification: hardResearchTurn, contextTokens: 50_000,
+				currentModelKey: "opencode-go/muse-ember-1.1-free" })?.chosen.model.provider;
+		}
+		expect(upgrade(120)).toBe("antigravity-cli");
+		expect(upgrade(19)).toBe("anthropic");
 	});
 
 	test("computes 5h spike pressure, 7d pacing pressure, and expiring surplus discount", () => {
@@ -446,7 +576,7 @@ providers:
 		expect(errSig?.trigger).toBe("tool_errors");
 		expect(errSig?.nextDifficulty).toBe(4);
 
-		// 3. Sudden +16k context growth on easy d2 task -> escalates to d3
+		// 3. Sudden +16k context growth after two tool turns -> d4.
 		const ctxSig = evaluateMidTaskEscalation(
 			{
 				active: true,
@@ -462,7 +592,7 @@ providers:
 			cfg,
 		);
 		expect(ctxSig?.trigger).toBe("context_growth");
-		expect(ctxSig?.nextDifficulty).toBe(3);
+		expect(ctxSig?.nextDifficulty).toBe(4);
 
 		// 4. Respects maxEscalationsPerTask cap (no thrashing)
 		const capped = evaluateMidTaskEscalation(

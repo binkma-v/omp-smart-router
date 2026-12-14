@@ -26,7 +26,7 @@ Instead of paying unpredictable pay-as-you-go API bills (or burning your expensi
 ## How It Works
 
 ### 1. 2D `(model, thinking_effort)` Optimization
-Intelligence isn't a single scalar per model — `low`, `medium`, `high`, and `xhigh` thinking efforts behave like distinct models with very different accuracy, latency, and hidden reasoning token budgets.
+The router reads OMP’s `model.int` once per model. Effort controls the reasoning budget independently. `model.tps` initializes throughput and measured EMA takes over after five samples. Missing scores use tier estimates labeled `estimate`. Explicit per-effort `modelOverrides` take precedence and use the same scale as OMP. The router’s default `d1…d5` thresholds are 15, 25, 38, 50 and 58 for both free and paid models.
 
 On every turn (`before_agent_start`):
 1. **Task assessment**. The judge estimates reasoning depth, novelty, interacting constraints, uncertainty, mechanical execution and confidence. It sees the current excerpt and up to four turns of structured metadata, including generated goals from the same judge, response type and tool failure counts. Raw history and tool results stay local. After restart, missing summaries are reconstructed using local rules. The default timeout is 4.5 seconds with a 768-token generation cap including provider reasoning.
@@ -39,7 +39,7 @@ On every turn (`before_agent_start`):
 
 ### 2. Token-Saving KV-Cache Protection on Model Switches
 Switching models mid-session invalidates the previous provider's prompt KV cache and forces a full re-prefill of the entire conversation history.
-- **Short context + easy turn**: Re-prefill cost is negligible → routes directly to a **free model** at its **maximum supported effort (`max` where supported, automatically clamped to `xhigh` otherwise)** — free tokens shouldn't be artificially throttled to `low`!
+- For independent `d1/d2` requests below the cache threshold (16k tokens by default), prefer healthy, qualified free models at their highest supported effort. Among rated free models within two points of the best, compare overall cost. Longer contexts retain cache-aware scoring.
 
 
 - **Long context (`>= 16k` tokens) + easy turn**: Re-prefill cost outweighs output savings → **stays on the active model (keeping KV cache warm, 0 re-prefill)** and simply **downgrades thinking effort to `low`**.
@@ -47,10 +47,10 @@ Switching models mid-session invalidates the previous provider's prompt KV cache
 - **Switch hysteresis**: Prevents flapping back and forth between similarly scored models.
 
 ### 3. Mid-Task Escalation (When a Task Turns Out Harder Mid-Flight)
-If a task was initially classified as easy (`d1/d2`) and handed to a free/fast model, `omp-smart-router` monitors each tool-calling turn (`turn_end`) and automatically escalates to a stronger `(model, effort)` before the next turn when it detects:
+After at least two tool turns and 14k tokens of context growth, the router reassesses d1–d3 work at d4. A reassessment only spends the escalation budget if the model or effort changes. Other triggers include
 - **Step overflow**: an easy task is still running tool calls after `3` turns;
 - **Consecutive tool errors**: `2` consecutive tool-error turns on any non-frontier tier;
-- **Context growth**: context balloons by `>= 14k` tokens mid-task (e.g., pulling in large source files or logs).
+- **Failed verification** can restore the task budget immediately.
 
 Capped at **1 escalation per prompt** by default (`midTaskEscalation.maxEscalationsPerTask: 1`) so it never thrashes KV cache.
 
@@ -62,11 +62,12 @@ Model catalogs change constantly — providers frequently roll out time-limited 
 
 ### 5. Live 5-Hour & 7-Day Quota Pacing (Local + Remote Gateway)
 
-Refreshes provider quota windows asynchronously in the background (0ms added to your turns):
+Quota updates run in the background. Routing and mid-task upgrades wait up to 1.2 seconds when data is stale or a window has reset, then use available data.
+
 - **Works on remote machines too**: Automatically detects an `omp` `auth-gateway` (`transport: pi-native`) from `~/.omp/agent/models.yml` (both YAML and JSON) and queries `GET /v1/usage`, falling back to local `omp usage --json --no-extensions`.
-- **Exhaustion avoidance (`>= 96%`)**: Immediately routes traffic away from exhausted 5h/7d windows until reset.
-- **5h spike protection & 7d burn-rate pacing**: Smoothly increases quota pressure when burning ahead of schedule or running below 35% remaining.
-- **Expiring surplus discount**: If a provider still has plenty of unused 7d quota about to reset soon (use-it-or-lose-it), gives it a gentle discount (`0.62x..0.85x`).
+- Weekly and monthly forecasts use up to 24 hours of usage changes per provider and window. With no history, the remaining window share sets expected demand. Expiring surplus reduces the cost weight.
+- Optional `lowUsageHours` applies daily in the specified time zone. The example projects 20% of daytime demand from midnight to 7 am. Omit it to weight every hour equally. Reported usage is unchanged.
+- Explicit rate limits, exhaustion and 5-hour usage at or above 96% still take priority.
 - **Google (`antigravity-cli`)**: Stays neutral (`1.00x`) since no usage endpoint exists, while `turn_end` error tracking applies automatic 10-minute backoff on rate-limit errors.
 
 ---
@@ -111,7 +112,7 @@ Inside `omp`:
 | :--- | :--- |
 | `/router` or `/router status` | Show router state, discovered free models, live 5h/7d quotas, and last routing decision |
 | `/router quota` | Force-refresh and display 5h / 7d / monthly usage and computed pressure multipliers |
-| `/router models` | Table of all discovered models with `Q(L/M/H/XH)`, live EMA `TPS`, quota weight, and `Q-PRES` |
+| `/router models` | Table of all discovered models with `INT` and its source, live EMA `TPS`, quota weight, and `Q-PRES` |
 | `/router dryrun <prompt>` | Simulate routing for `<prompt>` at current context size without sending it |
 | `/router scan` | Immediately rescan available & promotional free models + quotas |
 | `/router pin` / `/router unpin` | Lock or unlock the model for the current session |
@@ -126,6 +127,7 @@ Optional config file at `~/.omp/agent/smart-router.json` (auto-created when togg
 ```json
 {
   "enabled": true,
+  "lowUsageHours": { "timeZone": "America/Los_Angeles", "startHour": 0, "endHour": 7, "weight": 0.2 },
   "allowedProviders": ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"],
   "cacheKeepContextTokens": 16000,
   "switchHysteresis": 0.14,
@@ -154,7 +156,7 @@ Runtime state files (local only, `0600` permissions):
 ```text
 src/
 ├── index.ts       # OMP lifecycle hooks & /router slash command
-├── catalog.ts     # Dynamic model scanner, free/promo detection, 2D (model, effort) priors
+├── catalog.ts     # Dynamic model scanner, free/promo detection, OMP intelligence and throughput
 ├── classifier.ts  # 0-token heuristic fast path + low-token disableReasoning classifier
 ├── quota.ts       # Gateway /v1/usage & omp usage fetcher + 5h/7d pacing math
 ├── scorer.ts      # Pure 2D (model, effort) & KV-cache prefill cost decision engine

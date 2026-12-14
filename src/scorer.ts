@@ -51,7 +51,9 @@ function evaluateCandidate(
 ): CandidateEvaluation {
 	const { classification, currentModelKey, contextTokens, config } = input;
 	const isSameModel = item.key === currentModelKey;
-	const intelligence = item.profile.intelligence[effort];
+	const override = config.modelOverrides[item.key]?.intelligence?.[effort];
+	const explicit = typeof override === "number" && Number.isFinite(override) && override >= 0;
+	const intelligence = explicit ? override : item.intelligence;
 
 	// 1. Cold re-prefill tokens & latency incurred only when switching away from the active model.
 	const estimatedPrefillTokens = isSameModel ? 0 : Math.max(0, contextTokens);
@@ -139,6 +141,7 @@ function evaluateCandidate(
 		isFree: item.isFree,
 		isSameModel,
 		intelligence,
+		intelligenceSource: explicit ? "override" : item.intelligenceSource,
 		successPrior,
 		failurePenalty,
 		estimatedPrefillTokens,
@@ -213,14 +216,31 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 
 	if (allCandidates.length === 0) return undefined;
 
-	const qualified = allCandidates.filter((c) => c.intelligence >= minIntelligence);
-	const eligible =
-		qualified.length > 0
-			? qualified
-			: (() => {
-					const maxQ = Math.max(...allCandidates.map((c) => c.intelligence));
-					return allCandidates.filter((c) => c.intelligence >= maxQ - 2);
-				})();
+	const healthyKeys = new Set(pool
+		.filter((item) => !item.quotaExhausted && item.recentErrorPenalty === 0)
+		.map((item) => item.key));
+	const healthy = allCandidates.filter((c) => healthyKeys.has(c.modelKey));
+	const available = healthy.length ? healthy : allCandidates;
+	let eligible = available.filter((c) => c.intelligence >= minIntelligence);
+	if (!eligible.length) {
+		const maxQ = Math.max(...available.map((c) => c.intelligence));
+		eligible = available.filter((c) => c.intelligence >= maxQ - 2);
+	}
+
+	// For short, easy turns prefer the highest-rated healthy free models. Keep the
+	// regular cache and continuity policy for long contexts or an unfinished task.
+	const preferFree = healthy.length > 0 && classification.difficulty <= 2 && contextTokens < config.cacheKeepContextTokens &&
+		(!classification.continued || classification.stepDown);
+	if (preferFree) {
+		const free = eligible.filter((c) => c.isFree && c.intelligence >= minIntelligence);
+		if (free.length) eligible = free;
+	}
+	const rated = eligible.filter((c) => c.intelligenceSource !== "estimate");
+	if (rated.length) eligible = rated;
+	if (preferFree && eligible.every((c) => c.isFree)) {
+		const best = Math.max(...eligible.map((c) => c.intelligence));
+		eligible = eligible.filter((c) => c.intelligence >= best - 2);
+	}
 
 	eligible.sort((a, b) => a.totalScore - b.totalScore);
 
@@ -298,28 +318,22 @@ export function evaluateMidTaskEscalation(
 		};
 	}
 
-	// 2. An easy (d1/d2) task still executing tool loops after easyTurnLimit turns is not trivial.
-	const overTime = state.startedAt !== undefined && Date.now() - state.startedAt >= 90_000;
-	if (state.initialDifficulty <= 2 && (state.toolTurns >= cfg.easyTurnLimit || overTime)) {
-		const next: Difficulty = contextDelta >= cfg.contextGrowthTokens ? 4 : 3;
+	// Growth across tool turns can expose a synthesis task even after a d3 reassessment.
+	if (state.currentDifficulty <= 3 && state.toolTurns >= 2 && contextDelta >= cfg.contextGrowthTokens) {
 		return {
-			trigger: "step_overflow",
-			nextDifficulty: Math.max(state.currentDifficulty + 1, next) as Difficulty,
-			detail: `d${state.initialDifficulty} task reached ${overTime ? "90 seconds" : state.toolTurns + " tool turns"} -> d${Math.max(state.currentDifficulty + 1, next)}`,
+			trigger: "context_growth",
+			nextDifficulty: 4,
+			detail: `context grew +${Math.round(contextDelta / 1000)}k tok on d${state.currentDifficulty} task -> d4`,
 		};
 	}
 
-	// 3. Sudden large context ingestion on an easy task (e.g., reading large source files / logs).
-	if (
-		state.initialDifficulty <= 2 &&
-		state.toolTurns >= 2 &&
-		contextDelta >= cfg.contextGrowthTokens
-	) {
-		const next = Math.max(state.currentDifficulty + 1, 3) as Difficulty;
+	const overTime = state.startedAt !== undefined && Date.now() - state.startedAt >= 90_000;
+	if (state.currentDifficulty <= 2 && (state.toolTurns >= cfg.easyTurnLimit || overTime)) {
+		const next = contextDelta >= cfg.contextGrowthTokens ? 4 : 3;
 		return {
-			trigger: "context_growth",
+			trigger: "step_overflow",
 			nextDifficulty: next,
-			detail: `context grew +${Math.round(contextDelta / 1000)}k tok on d${state.initialDifficulty} task -> d${next}`,
+			detail: `d${state.initialDifficulty} task reached ${overTime ? "90 seconds" : state.toolTurns + " tool turns"} -> d${next}`,
 		};
 	}
 

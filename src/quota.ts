@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
-import type { ProviderQuotaState, QuotaSnapshot, QuotaWindowSnapshot } from "./types.ts";
+import type { ProviderQuotaState, QuotaSnapshot, QuotaWindowSnapshot, LowUsageHours } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -49,7 +49,61 @@ function defaultDurationMs(windowId: string): number {
 	return 24 * HOUR_MS;
 }
 
-function evaluateWindowPressure(w: QuotaWindowSnapshot, now: number): { pressure: number; exhausted: boolean } {
+// Walk local clock hours so a UTC gateway and the user's laptop agree across DST.
+function weightedWindowTime(start: number, reset: number, now: number, quiet: LowUsageHours) {
+	const { timeZone, startHour, endHour, weight } = quiet;
+	if (typeof timeZone !== "string" || startHour === endHour ||
+		!Number.isFinite(weight) || weight < 0 || weight > 1 ||
+		![startHour, endHour].every(h => Number.isInteger(h) && h >= 0 && h < 24)) return;
+	let clock: Intl.DateTimeFormat;
+	try {
+		clock = new Intl.DateTimeFormat("en-US", {
+			timeZone, hourCycle: "h23", hour: "2-digit", minute: "2-digit",
+		});
+	} catch {
+		return;
+	}
+	let total = 0;
+	let left = 0;
+	const length = (endHour - startHour + 24) % 24;
+	for (let t = start; t < reset;) {
+		const parts = clock.formatToParts(t);
+		const hour = Number(parts.find(p => p.type === "hour")!.value);
+		const minute = Number(parts.find(p => p.type === "minute")!.value);
+		const next = Math.min(reset, t + (60 - minute) * 60_000 - t % 60_000);
+		const rate = (hour - startHour + 24) % 24 < length ? weight : 1;
+		total += (next - t) * rate;
+		left += Math.max(0, next - Math.max(now, t)) * rate;
+		t = next;
+	}
+	return { total, left };
+}
+
+// Retain one observation per hour, separately for each provider and reset cycle.
+export function trackQuotaUsage(previous: QuotaSnapshot, next: QuotaSnapshot, quiet?: LowUsageHours): QuotaSnapshot {
+	const providers = { ...previous.providers };
+	for (const [provider, state] of Object.entries(next.providers)) {
+		const old = previous.providers[provider];
+		if (old && old.fetchedAt > state.fetchedAt) continue;
+		const windows = state.windows.map(w => {
+			if (!w.resetsAt || w.durationMs < DAY_MS) return w;
+			const prior = old?.windows.find(p => p.id === w.id && p.durationMs === w.durationMs &&
+				p.resetsAt && Math.abs(p.resetsAt - w.resetsAt!) < 60_000);
+			if (!prior || prior.usedFraction > w.usedFraction) return w;
+			const samples = (prior.samples ?? []).filter(p => p.at >= state.fetchedAt - DAY_MS);
+			if (old.fetchedAt >= state.fetchedAt - DAY_MS &&
+				(!samples.length || old.fetchedAt - samples[samples.length - 1]!.at >= HOUR_MS)) {
+				samples.push({ at: old.fetchedAt, used: prior.usedFraction });
+			}
+			return { ...w, samples };
+		});
+		providers[provider] = computeProviderQuotaState(provider, windows, state.fetchedAt, Date.now(), quiet);
+	}
+	return { ...next, providers, gatewayModelIds: next.gatewayModelIds ?? previous.gatewayModelIds };
+}
+
+function evaluateWindowPressure(w: QuotaWindowSnapshot, now: number, fetchedAt: number, quiet?: LowUsageHours):
+	{ pressure: number; exhausted: boolean; weightedMs?: number } {
 	// If the reset timestamp has already passed, the window has refilled.
 	if (w.resetsAt && w.resetsAt <= now) {
 		return { pressure: 1.0, exhausted: false };
@@ -58,38 +112,60 @@ function evaluateWindowPressure(w: QuotaWindowSnapshot, now: number): { pressure
 	const u = Math.max(0, Math.min(1, w.usedFraction));
 	const r = 1 - u;
 
-	if (u >= EXHAUSTED_THRESHOLD || w.status === "exhausted" || w.status === "rate_limited") {
+	if (u >= 1 || w.status === "exhausted" || w.status === "rate_limited") {
 		return { pressure: 6.0, exhausted: true };
 	}
 
 	const duration = w.durationMs > 0 ? w.durationMs : defaultDurationMs(w.id);
 	const leftMs = w.resetsAt ? Math.max(0, w.resetsAt - now) : duration * 0.5;
-	const tau = Math.max(0, Math.min(1, leftMs / duration)); // fraction of window time remaining
-	const elapsed = 1 - tau;
 	const id = w.id.toLowerCase();
+	const validReset = w.resetsAt && leftMs <= duration ? w.resetsAt : undefined;
+	const active = quiet && validReset && duration <= 32 * DAY_MS
+		? weightedWindowTime(validReset - duration, validReset, now, quiet) : undefined;
+	const remainingTime = active?.total ? active.left / active.total : Math.min(1, leftMs / duration);
 
 	if (id.includes("5h")) {
-		// Short-horizon spike protection; relaxes as reset approaches.
-		if (u <= 0.45) return { pressure: 1.0, exhausted: false };
-		const excess = (u - 0.45) / 0.55;
-		const timeFactor = Math.sqrt(Math.max(0.05, tau));
-		return { pressure: 1 + excess * excess * 2.8 * timeFactor, exhausted: false };
+		// A full short window may sit entirely inside the low-usage period.
+		const demand = active ? active.left / duration : remainingTime;
+		if (u >= EXHAUSTED_THRESHOLD) return { pressure: 6, exhausted: true, weightedMs: active?.left };
+		const excess = Math.max(0, (u - 0.45) / 0.55);
+		const pressure = 1 + excess * excess * 2.8 * Math.sqrt(Math.max(0, demand - r));
+		return { pressure, exhausted: false, weightedMs: active?.left };
 	}
 
-	if (id.includes("7d") || id.includes("week")) {
-		// Weekly pacing: avoid false alarms right after reset (u < 0.35),
-		// penalize sustained fast burn or running low (<35% left).
+	const weekly = id.includes("7d") || id.includes("week");
+	if (validReset) {
+		// Blend recent consumption with a six-hour prior at the sustainable rate.
+		// A short burst or a single idle sample should not dictate a whole week.
+		let demand = remainingTime;
+		const sample = w.samples?.[0];
+		if (sample && fetchedAt > sample.at && now - fetchedAt <= HOUR_MS && fetchedAt - sample.at <= DAY_MS && sample.used <= u) {
+			const elapsed = (quiet && duration <= 32 * DAY_MS
+				? weightedWindowTime(sample.at, fetchedAt, sample.at, quiet)?.total : undefined) ?? fetchedAt - sample.at;
+			const prior = 6 * HOUR_MS;
+			const rate = ((u - sample.used) * (active?.total ?? duration) + prior) / (elapsed + prior);
+			demand *= Math.max(0.5, Math.min(3, rate));
+		}
+		const deficit = demand - r;
+		// Keep the reserve when it will be needed. Release surplus near a known reset.
+		if (u >= EXHAUSTED_THRESHOLD && deficit >= 0) return { pressure: 6, exhausted: true, weightedMs: active?.left };
+		const urgency = Math.max(0, Math.min(1, (0.35 - remainingTime) / 0.15));
+		const surplus = Math.max(0, -deficit) / r;
+		const penalty = u >= (weekly ? 0.35 : 0.45) ? (weekly ? 2.4 : 1.4) * Math.max(0, deficit - 0.02) : 0;
+		const pressure = 1 + penalty - urgency * Math.min(0.65, surplus);
+		return { pressure, exhausted: false, weightedMs: active?.left };
+	}
+
+	if (u >= EXHAUSTED_THRESHOLD) return { pressure: 6, exhausted: true };
+
+	const elapsed = 1 - remainingTime;
+	if (weekly) {
+		// Missing or inconsistent reset: no expiry discount.
 		const paceDeficit = u >= 0.35 ? Math.max(0, u - elapsed) : 0;
 		const lowRemainingBoost = u > 0.65 ? Math.pow((u - 0.65) / 0.35, 1.6) * 1.4 : 0;
 
 		if (paceDeficit > 0.08 || lowRemainingBoost > 0) {
 			return { pressure: 1 + paceDeficit * 2.4 + lowRemainingBoost, exhausted: false };
-		}
-
-		// Expiring surplus: plenty of unused weekly quota about to reset soon -> gentle discount.
-		if (r >= 0.25 && tau <= 0.15 && r > tau + 0.15) {
-			const discount = Math.max(0.62, 1 - (r - tau) * 0.6);
-			return { pressure: discount, exhausted: false };
 		}
 
 		return { pressure: 1.0, exhausted: false };
@@ -117,6 +193,7 @@ export function computeProviderQuotaState(
 	windows: QuotaWindowSnapshot[],
 	fetchedAt: number,
 	now = Date.now(),
+	quiet?: LowUsageHours,
 ): ProviderQuotaState {
 	if (windows.length === 0) {
 		return {
@@ -135,14 +212,15 @@ export function computeProviderQuotaState(
 
 	const parts: string[] = [];
 	for (const w of windows) {
-		const res = evaluateWindowPressure(w, now);
+		const res = evaluateWindowPressure(w, now, fetchedAt, quiet);
 		if (res.exhausted) exhausted = true;
 		if (res.pressure > maxPressure) maxPressure = res.pressure;
 		if (res.pressure < minPressure) minPressure = res.pressure;
 
 		const pct = Math.round(Math.max(0, Math.min(1, w.usedFraction)) * 100);
 		const resetStr = w.resetsAt ? ` (resets ${formatResetDuration(w.resetsAt - now)})` : "";
-		parts.push(`${w.id}:${pct}%${resetStr}`);
+		const active = res.weightedMs === undefined ? "" : ` [${(res.weightedMs / HOUR_MS).toFixed(1)}h equivalent]`;
+		parts.push(`${w.id}:${pct}%${resetStr}${active}`);
 	}
 
 	const pressureMultiplier = exhausted ? 6.0 : maxPressure > 1.0 ? maxPressure : minPressure;
@@ -157,7 +235,7 @@ export function computeProviderQuotaState(
 	};
 }
 
-export function parseUsageReports(rawJson: string, now = Date.now()): QuotaSnapshot | undefined {
+export function parseUsageReports(rawJson: string, now = Date.now(), quiet?: LowUsageHours): QuotaSnapshot | undefined {
 	try {
 		const parsed = JSON.parse(rawJson) as RawUsageOutput;
 		if (!Array.isArray(parsed.reports)) return undefined;
@@ -185,6 +263,7 @@ export function parseUsageReports(rawJson: string, now = Date.now()): QuotaSnaps
 				windows,
 				report.fetchedAt ?? now,
 				now,
+				quiet,
 			);
 		}
 
@@ -286,6 +365,7 @@ async function fetchGatewayModelIds(
 async function fetchQuotaFromGateway(
 	endpoint: GatewayEndpoint,
 	timeoutMs: number,
+	quiet?: LowUsageHours,
 ): Promise<QuotaSnapshot | undefined> {
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -296,7 +376,7 @@ async function fetchQuotaFromGateway(
 		});
 		if (!res.ok) return undefined;
 		const text = await res.text();
-		const snap = parseUsageReports(text, Date.now());
+		const snap = parseUsageReports(text, Date.now(), quiet);
 		return snap && Object.keys(snap.providers).length > 0 ? snap : undefined;
 	} catch {
 		return undefined;
@@ -305,12 +385,12 @@ async function fetchQuotaFromGateway(
 	}
 }
 
-export async function fetchQuotaSnapshot(timeoutMs = 4000): Promise<QuotaSnapshot | undefined> {
+export async function fetchQuotaSnapshot(timeoutMs = 4000, quiet?: LowUsageHours): Promise<QuotaSnapshot | undefined> {
 	// 1. Prefer auth-gateway `/v1/usage` + `/v1/models` in parallel (fast ~30ms HTTP GET).
 	const gateway = detectGatewayEndpoint();
 	if (gateway) {
 		const [fromGw, modelIds] = await Promise.all([
-			fetchQuotaFromGateway(gateway, timeoutMs),
+			fetchQuotaFromGateway(gateway, timeoutMs, quiet),
 			fetchGatewayModelIds(gateway, timeoutMs),
 		]);
 		if (fromGw) {
@@ -332,7 +412,7 @@ export async function fetchQuotaSnapshot(timeoutMs = 4000): Promise<QuotaSnapsho
 			maxBuffer: 2 * 1024 * 1024,
 			env,
 		});
-		return parseUsageReports(stdout, Date.now());
+		return parseUsageReports(stdout, Date.now(), quiet);
 	} catch {
 		return undefined;
 	}
@@ -342,6 +422,7 @@ export function formatQuotaReport(
 	snapshot: QuotaSnapshot,
 	allowedProviders: readonly string[],
 	now = Date.now(),
+	quiet?: LowUsageHours,
 ): string {
 	const ageSec = snapshot.updatedAt > 0 ? Math.max(0, Math.round((now - snapshot.updatedAt) / 1000)) : -1;
 	const header =
@@ -353,7 +434,7 @@ export function formatQuotaReport(
 		if (!state) {
 			lines.push(`  ${provider.padEnd(16)} unavailable -> neutral 1.00x (rate-limit backoff still active)`);
 		} else {
-			const fresh = computeProviderQuotaState(provider, state.windows, state.fetchedAt, now);
+			const fresh = computeProviderQuotaState(provider, state.windows, state.fetchedAt, now, quiet);
 			lines.push(`  ${provider.padEnd(16)} ${fresh.summary}`);
 		}
 	}

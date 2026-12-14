@@ -1,8 +1,8 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { scanAvailableModels } from "./catalog.ts";
+import { scanAvailableModels, updateQuotaPressure } from "./catalog.ts";
 import { classifyPrompt, type PreviousTask } from "./classifier.ts";
-import { fetchQuotaSnapshot, formatQuotaReport } from "./quota.ts";
+import { fetchQuotaSnapshot, formatQuotaReport, trackQuotaUsage } from "./quota.ts";
 import { chooseRoute, evaluateMidTaskEscalation } from "./scorer.ts";
 import {
 	CONFIG_PATH,
@@ -40,17 +40,16 @@ function formatDecisionSummary(decision: RouteDecision): string {
 function formatModelsTable(catalog: readonly DiscoveredModel[]): string {
 	const sorted = [...catalog].sort((a, b) => {
 		const order = { free: 0, fast: 1, balanced: 2, frontier: 3 };
-		return order[a.profile.tier] - order[b.profile.tier] || b.profile.intelligence.high - a.profile.intelligence.high;
+		return order[a.profile.tier] - order[b.profile.tier] || b.intelligence - a.intelligence;
 	});
 
 	const lines = [
 		`Discovered ${sorted.length} models (${sorted.filter((m) => m.isFree).length} free/promo):`,
-		"TIER      | MODEL                                   | Q(L/M/H/XH/MAX)   | TPS  | QUOTA | Q-PRES | CTX",
+		"TIER      | MODEL                                   | INT    SOURCE     | TPS  | QUOTA | Q-PRES | CTX",
 		"----------+-----------------------------------------+-------------------+------+-------+--------+-----",
 	];
 	for (const m of sorted) {
-		const q = m.profile.intelligence;
-		const qStr = `${q.low}/${q.medium}/${q.high}/${q.xhigh}/${q.max}`.padEnd(17);
+		const qStr = `${m.intelligence.toFixed(1).padEnd(6)} ${m.intelligenceSource}`.padEnd(17);
 		const ctxK = `${Math.round((m.model.contextWindow ?? 0) / 1000)}k`;
 		const qPres = m.quotaExhausted ? "EXH!  " : `${m.quotaPressure.toFixed(2)}x`.padStart(6);
 		const errMark = m.recentErrorPenalty > 0 ? " !" : "";
@@ -75,7 +74,7 @@ function formatStatusReport(
 		`Models scanned: ${catalog.length} (${freeList.length} free: ${freeList.join(", ") || "none"})`,
 		`Config: ${CONFIG_PATH}`,
 		"",
-		formatQuotaReport(quota, config.allowedProviders),
+		formatQuotaReport(quota, config.allowedProviders, Date.now(), config.lowUsageHours),
 	];
 
 	if (lastDecision) {
@@ -85,6 +84,7 @@ function formatStatusReport(
 			`Last turn: d${classification.difficulty} (${classification.kind}, out=${classification.outputScale}, ${classification.source} ${classification.classifierMs}ms)`,
 			`Chosen: ${chosen.modelKey}:${chosen.effort} | switched=${switchedModel} | keptCache=${keptCache} | ctx=${contextTokens} tok | re-prefill=${chosen.estimatedPrefillTokens} tok`,
 			"Task: " + formatDecisionSummary(lastDecision) + (classification.uncertain ? " | uncertain" : ""),
+			`INT: ${chosen.intelligence} (${chosen.intelligenceSource})`,
 			`Easier turns: ${classification.easierTurns ?? 0}/2 | step down: ${Boolean(classification.stepDown)} | failure penalty: ${chosen.failurePenalty.toFixed(2)}`,
 			`Reason: ${lastDecision.reason}`,
 		);
@@ -114,18 +114,16 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	let turnModelKey: string | undefined;
 	const pinnedSessions = new Set<string>();
 
-	const triggerQuotaRefresh = (force = false): Promise<void> => {
-		const stale = Date.now() - quota.updatedAt >= config.quotaRefreshIntervalMs;
-		if (!force && !stale) return Promise.resolve();
+	const triggerQuotaRefresh = (): Promise<void> => {
 		if (quotaRefreshInFlight) return quotaRefreshInFlight;
 
-		quotaRefreshInFlight = fetchQuotaSnapshot()
+		quotaRefreshInFlight = fetchQuotaSnapshot(undefined, config.lowUsageHours)
 			.then((next) => {
 				if (
 					next &&
 					(Object.keys(next.providers).length > 0 || (next.gatewayModelIds?.length ?? 0) > 0)
 				) {
-					quota = next;
+					quota = trackQuotaUsage(quota, next, config.lowUsageHours);
 					saveQuotaSnapshot(quota);
 					// Force catalog rebuild on next turn so updated 5h/7d pressures & gateway models apply immediately.
 					lastScanAt = 0;
@@ -138,9 +136,24 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		return quotaRefreshInFlight;
 	};
 
+	const refreshForRouting = async () => {
+		const now = Date.now();
+		const crossedReset = Object.values(quota.providers).some(provider =>
+			provider.windows.some(w => w.resetsAt && w.resetsAt > quota.updatedAt && w.resetsAt <= now));
+		if (!crossedReset && now - quota.updatedAt < config.quotaRefreshIntervalMs) return;
+		const timeout = Promise.withResolvers<void>();
+		const timer = setTimeout(timeout.resolve, 1200);
+		try {
+			await Promise.race([triggerQuotaRefresh(), timeout.promise]);
+		} finally {
+			clearTimeout(timer);
+		}
+	};
+
 	const refreshCatalog = (ctx: ExtensionContext, force = false): DiscoveredModel[] => {
 		const now = Date.now();
 		if (!force && catalog.length > 0 && now - lastScanAt < config.scanIntervalMs) {
+			updateQuotaPressure(catalog, config, quota, now);
 			return catalog;
 		}
 		config = loadConfig();
@@ -171,11 +184,12 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		previousTasks.length = 0;
 		refreshCatalog(ctx, true);
 		// Non-blocking background refresh of 5h/7d quotas.
-		void triggerQuotaRefresh(true);
+		void triggerQuotaRefresh();
 		updateStatus(ctx);
 	});
 
 	const routePrompt = async (prompt: string, hasImages: boolean, ctx: ExtensionContext) => {
+		await refreshForRouting();
 		const models = refreshCatalog(ctx);
 		if (models.length === 0) return;
 		const classification = await classifyPrompt(prompt, hasImages, models, config, ctx, previousTasks);
@@ -190,7 +204,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				: undefined;
 
 		return chooseRoute({
-			catalog: models,
+			catalog: lastScanAt ? models : refreshCatalog(ctx),
 			classification,
 			currentModelKey: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 			currentEffort,
@@ -208,19 +222,6 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		if (pinnedSessions.has(sessionId)) {
 			updateStatus(ctx);
 			return;
-		}
-
-		// On cold boot before we have any cached gateway model list, wait briefly so we never hit 404 ghost models.
-		if (!quota.gatewayModelIds) {
-			const timeout = Promise.withResolvers<void>();
-			const timer = setTimeout(timeout.resolve, 1200);
-			try {
-				await Promise.race([triggerQuotaRefresh(true), timeout.promise]);
-			} finally {
-				clearTimeout(timer);
-			}
-		} else {
-			void triggerQuotaRefresh(false);
 		}
 
 		const decision = await routePrompt(event.prompt, Boolean(event.images?.length), ctx);
@@ -347,7 +348,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				}
 			}
 
-			void triggerQuotaRefresh(true);
+			void triggerQuotaRefresh();
 			return;
 		}
 
@@ -379,10 +380,11 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		taskState.verificationFailed = failedCheck || (hadToolError && lastDecision?.classification.phase === "verification");
 		taskState.consecutiveToolErrors = hadToolError ? taskState.consecutiveToolErrors + 1 : 0;
 
-		const contextTokens = ctx.getContextUsage()?.tokens ?? taskState.startContextTokens;
+		const contextTokens = ctx.getContextUsage()?.tokens ?? (assistant.usage?.totalTokens || taskState.startContextTokens);
 		const signal = evaluateMidTaskEscalation(taskState, contextTokens, config.midTaskEscalation);
 		if (!signal) return;
 
+		await refreshForRouting();
 		const models = refreshCatalog(ctx);
 		const currentModelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
 		const escalatedDecision = chooseRoute({
@@ -411,17 +413,26 @@ export default function smartRouter(pi: ExtensionAPI): void {
 
 		if (!escalatedDecision) return;
 
+		const changed = escalatedDecision.switchedModel ||
+			(escalatedDecision.chosen.model.reasoning && pi.getThinkingLevel() !== escalatedDecision.chosen.effort);
 		if (escalatedDecision.switchedModel) {
 			const ok = await pi.setModel(escalatedDecision.chosen.model);
 			if (!ok) return;
 		}
-		if (escalatedDecision.chosen.model.reasoning) {
+		if (changed && escalatedDecision.chosen.model.reasoning) {
 			pi.setThinkingLevel(escalatedDecision.chosen.effort);
 		}
 
-		taskState.escalations += 1;
 		taskState.currentDifficulty = signal.nextDifficulty;
+		taskState.taskDifficulty = escalatedDecision.classification.taskDifficulty;
 		taskState.consecutiveToolErrors = 0;
+		// Reclassifying the same model at the same effort spends no switch budget.
+		if (!changed) {
+			lastDecision = escalatedDecision;
+			updateStatus(ctx);
+			return;
+		}
+		taskState.escalations += 1;
 		lastDecision = {
 			...escalatedDecision,
 			reason: `mid-task escalation (${signal.detail}) -> ${escalatedDecision.chosen.model.id}:${escalatedDecision.chosen.effort}`,
@@ -490,14 +501,14 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			}
 
 			if (cmd === "quota") {
-				await triggerQuotaRefresh(true);
+				await triggerQuotaRefresh();
 				refreshCatalog(ctx, true);
-				ctx.ui.notify(formatQuotaReport(quota, config.allowedProviders), "info");
+				ctx.ui.notify(formatQuotaReport(quota, config.allowedProviders, Date.now(), config.lowUsageHours), "info");
 				return;
 			}
 
 			if (cmd === "scan") {
-				await triggerQuotaRefresh(true);
+				await triggerQuotaRefresh();
 				const scanned = refreshCatalog(ctx, true);
 				const freeKeys = scanned.filter((m) => m.isFree).map((m) => m.key);
 				ctx.ui.notify(
@@ -528,6 +539,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				ctx.ui.notify(
 					[
 						formatDecisionSummary(decision),
+						`INT: ${decision.chosen.intelligence} (${decision.chosen.intelligenceSource})`,
 						`Estimated success (prior): ${Math.round(decision.chosen.successPrior * 100)}% | failure penalty: ${decision.chosen.failurePenalty.toFixed(2)}`,
 						`Dry run (${classification.source}, ${classification.classifierMs}ms):`,
 						decision.reason,

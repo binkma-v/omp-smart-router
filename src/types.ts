@@ -23,13 +23,13 @@ export const OUTPUT_SCALE_TOKENS: Record<OutputScale, number> = {
 	l: 2200,
 };
 
-/** Minimum effective intelligence score required for each difficulty tier. */
+/** Router policy on the OMP int scale. Applied equally to paid and free models. */
 export const DIFFICULTY_MIN_INTELLIGENCE: Record<Difficulty, number> = {
-	1: 50,
-	2: 64,
-	3: 76,
-	4: 85,
-	5: 92,
+	1: 15,
+	2: 25,
+	3: 38,
+	4: 50,
+	5: 58,
 };
 
 
@@ -64,8 +64,6 @@ export interface Classification {
 }
 
 export interface ModelProfile {
-	/** Effective intelligence score (0-100) for each thinking effort level. */
-	intelligence: Record<EffortLevel, number>;
 	/** Prior output throughput in tokens/sec before live EMA calibration. */
 	baseTps: number;
 	/** Prior time-to-first-token in ms before live EMA calibration. */
@@ -77,12 +75,21 @@ export interface ModelProfile {
 	tier: ModelTier;
 }
 
+export interface LowUsageHours {
+	timeZone: string;
+	weight: number; // Expected hourly consumption relative to normal hours (0..1).
+	startHour: number;
+	endHour: number; // A smaller value ends on the next day.
+}
+
 export interface QuotaWindowSnapshot {
 	id: string; // e.g. "5h", "7d", "monthly"
 	usedFraction: number; // 0..1
 	durationMs: number;
 	resetsAt?: number;
 	status?: string;
+	/** Hourly observations in this provider's current quota window. */
+	samples?: { at: number; used: number }[];
 }
 
 export interface ProviderQuotaState {
@@ -96,7 +103,7 @@ export interface ProviderQuotaState {
 	 * - > 1.0: elevated 5h or 7d burn-rate pressure
 	 */
 	pressureMultiplier: number;
-	/** True when a 5h or 7d window is effectively exhausted (>= 96% used). */
+	/** True when a window is exhausted or its remaining reserve needs protection. */
 	exhausted: boolean;
 	summary: string;
 }
@@ -110,6 +117,8 @@ export interface QuotaSnapshot {
 
 
 export interface DiscoveredModel {
+	intelligence: number;
+	intelligenceSource: "omp" | "estimate";
 	key: string; // `${provider}/${id}`
 	model: Model<Api>;
 	isFree: boolean;
@@ -152,7 +161,7 @@ export interface MidTaskEscalationConfig {
 	easyTurnLimit: number;
 	/** Escalate after this many consecutive tool-error turns on any non-frontier task. */
 	toolErrorThreshold: number;
-	/** Escalate easy (d1/d2) tasks when context grows by at least this many tokens during the task. */
+	/** Reassess d1–d3 tasks at d4 after at least two tool turns and this much context growth. */
 	contextGrowthTokens: number;
 	/** Maximum mid-task escalations allowed per user prompt (default: 1 to protect KV cache). */
 	maxEscalationsPerTask: number;
@@ -180,6 +189,7 @@ export interface EscalationSignal {
 }
 
 export interface RouterConfig {
+	lowUsageHours?: LowUsageHours;
 	enabled: boolean;
 	/** Providers eligible for routing (default: your 4 annual-plan providers). */
 	allowedProviders: string[];
@@ -225,6 +235,7 @@ export interface RouterConfig {
 }
 
 export interface CandidateEvaluation {
+	intelligenceSource: "omp" | "estimate" | "override";
 	successPrior: number;
 	failurePenalty: number;
 	modelKey: string;

@@ -8,6 +8,15 @@ const judge = mock(async () => ({ content: [{ type: "text", text: answer }] }));
 mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple: judge }));
 const { classifyPrompt, classifyHeuristic } = await import("../src/classifier.ts");
 
+test("cross-source planning requires more reasoning than lookup over the same material", async () => {
+	answer = '{"d":2,"phase":"design","synthesis":true}';
+	const plan = await classifyPrompt("整合所有章节，给出整体修订方案", false, catalog, DEFAULT_CONFIG, context());
+	expect(plan.difficulty).toBe(4);
+	answer = '{"d":1,"phase":"analysis","synthesis":false}';
+	const lookup = await classifyPrompt("找第二章的标题", false, catalog, DEFAULT_CONFIG, context());
+	expect(lookup.difficulty).toBe(1);
+});
+
 test("uses a bounded goal only with its original judge and restores the budget after wrapup", async () => {
 	const ctx = context("private-project", "done");
 	answer = '{"d":4,"k":"code","phase":"design","goal":"redesign scheduling"}';
