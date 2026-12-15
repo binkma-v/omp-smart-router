@@ -391,6 +391,11 @@ export function updateQuotaPressure(
 		computeProviderQuotaState(provider, raw.windows, raw.fetchedAt, now, config.lowUsageHours),
 	] as const));
 	for (const item of models) {
+		if (item.isFree) {
+			item.quotaPressure = 1;
+			item.quotaExhausted = false;
+			continue;
+		}
 		const state = states.get(item.model.provider);
 		item.quotaPressure = state?.pressureMultiplier ?? 1;
 		item.quotaExhausted = state?.exhausted ?? false;

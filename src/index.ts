@@ -737,7 +737,8 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		const usable = preferred.filter((selector) => {
 			const key = selector.replace(SELECTOR_EFFORT, "");
 			const provider = selectorProvider(key);
-			return (!provider || (!exhausted.has(provider) && loadProviderCooldown(provider) <= now)) &&
+			const free = models.find((m) => m.key === key)?.isFree ?? false;
+			return (!provider || free || (!exhausted.has(provider) && loadProviderCooldown(provider) <= now)) &&
 				(telemetry[key]?.blockedUntil ?? 0) <= now;
 		});
 		const represented = new Set(usable.map(selectorProvider));
@@ -856,8 +857,9 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				const current = activeSetting(ctx).model;
 				if (current && ctx.model && canSwitch(ctx) && ctx.isIdle()) {
 					const now = Date.now();
+					const currentEntry = scanned.find((m) => m.key === current);
 					if ((telemetry[current]?.blockedUntil ?? 0) > now ||
-						exhaustedProviders(now).has(ctx.model.provider)) {
+						(!currentEntry?.isFree && exhaustedProviders(now).has(ctx.model.provider))) {
 						await recover(ctx, scanned, current, "current model unavailable after scan");
 					}
 				}

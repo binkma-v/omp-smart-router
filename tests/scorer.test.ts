@@ -785,5 +785,27 @@ providers:
 		);
 		expect(capped).toBeUndefined();
 	});
+
+	test("free models ignore provider quota exhaustion and pressure", () => {
+		const now = Date.now();
+		const quota: QuotaSnapshot = {
+			updatedAt: now,
+			providers: {
+				"opencode-go": computeProviderQuotaState(
+					"opencode-go",
+					[{ id: "5h", usedFraction: 0.99, durationMs: 5 * HOUR_MS, resetsAt: now + 3 * HOUR_MS }],
+					now,
+					now,
+				),
+			},
+		};
+		expect(quota.providers["opencode-go"]!.exhausted).toBe(true);
+
+		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {}, quota, now);
+		const freeModel = catalog.find((m) => m.isFree && m.model.provider === "opencode-go")!;
+		expect(freeModel).toBeDefined();
+		expect(freeModel.quotaExhausted).toBe(false);
+		expect(freeModel.quotaPressure).toBe(1);
+	});
 });
 
