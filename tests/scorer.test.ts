@@ -670,6 +670,19 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(decision!.switchedModel).toBe(true);
 	});
 
+	test("never falls back to exhausted models even when other candidates recently errored", () => {
+		const catalog = scanAvailableModels([
+			fakeModel("anthropic", "exhausted", { int: 64 }),
+			fakeModel("openai-codex", "available", { int: 42 }),
+		], DEFAULT_CONFIG, {});
+		const input = { catalog, config: DEFAULT_CONFIG, classification: hardResearchTurn, contextTokens: 0 };
+		catalog[0]!.quotaExhausted = true;
+		catalog[1]!.recentErrorPenalty = 30;
+		expect(chooseRoute(input)?.chosen.modelKey).toBe("openai-codex/available");
+		catalog[1]!.quotaExhausted = true;
+		expect(chooseRoute(input)).toBeUndefined();
+	});
+
 	test("parses gateway endpoint from both YAML and JSON models.yml", () => {
 		const yaml = `
 providers:

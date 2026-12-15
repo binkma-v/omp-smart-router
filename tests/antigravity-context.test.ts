@@ -374,7 +374,7 @@ describe("Prefix lock, 1M live resume, checkpoint delta, and error recovery", ()
 		expect(r2.stats.mode).toBe("none");
 	});
 
-	test("switching away to Claude and back to Antigravity condenses only the post-checkpoint delta", async () => {
+	test("switching away and back with an oversized prefix falls back to full condense that always fits", async () => {
 		const mgr = new AntigravityContextManager();
 		const preCheckpoint = makeToolTurn(1, {
 			toolBytes: 120_000,
@@ -388,6 +388,37 @@ describe("Prefix lock, 1M live resume, checkpoint delta, and error recovery", ()
 		const combinedHistory = [...preCheckpoint, ...claudeDelta];
 
 		// Claude completed the last turn so Antigravity is NOT in live resume mode.
+		mgr.noteTurnCompleted("s-delta-full", CLAUDE_MODEL, true);
+
+		const res = await mgr.prepareContext({
+			sessionId: "s-delta-full",
+			messages: combinedHistory,
+			model: AGY_MODEL,
+			cfg: CFG,
+		});
+
+		expect(res.messages).toBeDefined();
+		// Prefix + condensed delta would exceed the budget, and the checkpoint
+		// digest may be stale after pruning, so everything is condensed and the
+		// returned array must fit even under a fresh replay.
+		expect(res.stats.scope).toBe("full");
+		expect(measureAntigravityReplayBytes(res.messages!)).toBeLessThanOrEqual(CFG.maxReplayBytes);
+		expect(res.stats.afterBytes).toBe(measureAntigravityReplayBytes(res.messages!));
+	});
+
+	test("switching away and back condenses only the delta when the combined result fits", async () => {
+		const mgr = new AntigravityContextManager();
+		const preCheckpoint = makeToolTurn(1, {
+			toolBytes: 20_000,
+			provider: "antigravity-cli",
+			checkpoint: true,
+		});
+		const claudeDelta = [
+			...makeToolTurn(2, { thinkingBytes: 90_000, toolBytes: 90_000, provider: "anthropic" }),
+			userMsg("back to gemini now", 50_000),
+		];
+		const combinedHistory = [...preCheckpoint, ...claudeDelta];
+
 		mgr.noteTurnCompleted("s-delta", CLAUDE_MODEL, true);
 
 		const res = await mgr.prepareContext({
@@ -400,10 +431,9 @@ describe("Prefix lock, 1M live resume, checkpoint delta, and error recovery", ()
 		expect(res.messages).toBeDefined();
 		expect(res.stats.scope).toBe("delta");
 		expect(res.stats.afterBytes).toBeLessThanOrEqual(CFG.maxReplayBytes);
+		expect(measureAntigravityReplayBytes(res.messages!)).toBeLessThanOrEqual(CFG.maxReplayBytes);
 		// Pre-checkpoint prefix is 100% intact so OMP's restore digest still matches!
 		expect(JSON.stringify(res.messages!.slice(0, preCheckpoint.length))).toBe(JSON.stringify(preCheckpoint));
-		// Post-checkpoint delta fits cleanly under 135KB!
-		expect(measureAntigravityReplayBytes(res.messages!.slice(preCheckpoint.length))).toBeLessThanOrEqual(CFG.maxReplayBytes);
 	});
 
 	test("noteReplayLimitError invalidates stale checkpoint/lock and forces full retrim below tightened cap", async () => {

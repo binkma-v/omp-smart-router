@@ -20,7 +20,7 @@
 | ♻️ **保护 KV 缓存** | 在符合条件的候选模型之间考虑缓存收益；长上下文本身不排除免费模型 |
 | 🧩 **插队的小问题不换模型** | 难任务中间插一个简单问题，保持当前模型；简单的 subagent 用便宜模型 |
 | 🚀 **中途升级** | 工具反复报错、简单任务一直跑不完、上下文大幅增长时，重新评估一次 |
-| 🛡️ **故障切换** | 被拦截或被限流的模型自动隔离，这一轮马上换别的模型 |
+| 🛡️ **故障切换** | 跳过被隔离的模型和额度耗尽的账号；切换当前模型，但不重发失败请求 |
 | 🆓 **免费和限免模型** | 每 10 分钟重新扫描，d1–d3 优先选健康、能力达标且装得下请求的免费模型；会拿数据训练的模型默认不用 |
 | 📝 **决策日志** | 每次路由、手动改动和结果都记在本地，`/router log` 查看汇总 |
 
@@ -70,7 +70,7 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 | `/router quota` | 刷新 5h / 7d / 月度用量 |
 | `/router dryrun <请求>` | 只看这条请求会被派给谁，不真正发送 |
 | `/router log [天数]` | 最近的决策汇总 |
-| `/router scan` | 立即重新扫描模型和额度 |
+| `/router scan` | 刷新模型和额度；空闲且未锁定时，切换已不可用的当前模型 |
 | `/router pin` · `unpin` | 锁定或解锁本会话的模型 |
 | `/router on` · `off` | 打开或关闭自动路由 |
 
@@ -137,7 +137,7 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
   - 其他 provider 按标价计；
   - 免费模型不计 token 成本。
 - **额度有富余**：某个 provider 的额度压力低于 0.9 时，d2–d4 的任务升一档。
-- **插队的小问题**：d4 以上的任务后，独立的 d1–d2 问答不换模型，也不覆盖待继续的任务；新的实现任务会覆盖。d1–d3 的 default/`task` subagent 走更便宜的路由。
+- **插队的小问题**：d4 以上的任务后，独立的 d1–d2 问答不换模型，也不覆盖待继续的任务；新的实现任务会覆盖。d1–d3 的 default/`task` 子任务未指定模型时优先走便宜的路由。子任务保留可用的已配置模型，并提供其他渠道给 OMP 原生重试切换。
 - **迟滞阈值**：防止在几个分数接近的模型之间来回切换。
 
 </details>
@@ -154,8 +154,9 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
   - 周度预测参考最近 24 小时的用量；
   - 5 小时窗口用到 96% 以上，或者收到明确的限流，这两种情况优先于其他规则。
 - **故障切换**：
-  - 400/403/404 和隐私类错误：隔离 24 小时；
-  - 429：按提示的重置时间隔离，最短 5 分钟、最长 6 小时。
+  - 策略或隐私类错误：隔离对应模型 24 小时；
+  - 限流：按提示的重置时间隔离，未提供时间则隔离 20 分钟；明确是账号或套餐限额时，同渠道的模型也暂停使用；
+  - 重新扫描不会清除尚未到期的隔离，也不会重发失败请求。
 
 </details>
 
@@ -168,6 +169,7 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 | `smart-router.json` | 配置 |
 | `smart-router-telemetry.json` | 速度、错误、隔离记录 |
 | `smart-router-quota.json` | 额度缓存 |
+| `smart-router-cooldowns/` | 从失败请求得到的渠道账号冷却时间 |
 | `smart-router-decisions.jsonl` | 决策日志 |
 
 决策日志里每条请求只保留前 120 个字，超过 5 MB 会自动轮换；设 `"decisionLog": false` 可以关闭。

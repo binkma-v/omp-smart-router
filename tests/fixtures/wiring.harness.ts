@@ -17,6 +17,7 @@ const gateway = Bun.serve({
 				{ id: "opencode-go/muse-ember-1.1-free" },
 				{ id: "anthropic/claude-opus-5-5" },
 				{ id: "antigravity-cli/gemini-4-neon" },
+				{ id: "antigravity-cli/gemini-4-hydrogen" },
 			],
 		})
 		: Response.json({ reports: [] }),
@@ -51,7 +52,7 @@ describe("extension wiring", () => {
 		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
 		let thinking = "medium";
 		const ctx = {
-			mode: "interactive", hasUI: true, model: opus as unknown,
+			mode: "interactive", agent: { kind: "main" }, hasUI: true, model: opus as unknown,
 			ui: { setStatus() {}, notify() {} },
 			sessionManager: { getSessionId: () => "s1", getBranch: () => [], getLeafId: () => "leaf" },
 			modelRegistry: { getAvailable: () => [muse, opus], getApiKey: async () => "key" },
@@ -105,7 +106,7 @@ describe("extension wiring", () => {
 		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
 		let thinking = "high";
 		const ctx = {
-			mode: "interactive", hasUI: true, model: opus as unknown,
+			mode: "interactive", agent: { kind: "main" }, hasUI: true, model: opus as unknown,
 			ui: { setStatus() {}, notify() {} },
 			sessionManager: { getSessionId: () => "s2", getBranch: () => [], getLeafId: () => "leaf" },
 			modelRegistry: { getAvailable: () => [muse, opus], getApiKey: async () => "key" },
@@ -131,9 +132,9 @@ describe("extension wiring", () => {
 		expect(judgeCalls).toBe(calls + 1);
 
 		expect(await fire("before_subagent_spawn", { agent: "task", modelRole: "task", patterns: [] }))
-			.toMatchObject({ model: "opencode-go/muse-ember-1.1-free:max" });
-		expect(await fire("before_subagent_spawn", { agent: "task", modelRole: "task", patterns: ["anthropic/*"] })).toBeUndefined();
-		expect(await fire("before_subagent_spawn", { agent: "explore", modelRole: "smol", patterns: [] })).toBeUndefined();
+			.toMatchObject({ model: ["opencode-go/muse-ember-1.1-free:max", "anthropic/claude-opus-5-5:low"] });
+		expect(await fire("before_subagent_spawn", { agent: "explore", modelRole: "smol", patterns: ["anthropic/*"] }))
+			.toMatchObject({ model: ["anthropic/*", "opencode-go/muse-ember-1.1-free:max"] });
 
 		await fire("turn_start");
 		await Bun.sleep(80);
@@ -155,12 +156,15 @@ describe("extension wiring", () => {
 		await fire("turn_start");
 		await fire("before_agent_start", { reason: "prompt", prompt: "推导状态迁移中断后的恢复不变量" });
 		expect(ctx.model).toBe(opus);
-		expect(await fire("before_subagent_spawn", { agent: "task", modelRole: "task", patterns: [] })).toBeUndefined();
+		expect(await fire("before_subagent_spawn", { agent: "task", modelRole: "task", patterns: [] }))
+			.toMatchObject({ model: ["anthropic/claude-opus-5-5", "opencode-go/muse-ember-1.1-free:max"] });
 
 		const file = path.join(home, ".omp", "agent", "smart-router-decisions.jsonl");
 		const records = fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((r) => r.session === "s2");
 		expect(records.filter((r) => r.t === "route").length).toBe(3);
-		expect(records.filter((r) => r.t === "subagent").length).toBe(1);
+		expect(records.filter((r) => r.t === "subagent").map((r) => r.to.model)).toEqual([
+			"opencode-go/muse-ember-1.1-free", "anthropic/*", "anthropic/claude-opus-5-5",
+		]);
 	});
 
 	test("antigravity context hook trims/summarizes >150KB replays, locks prefix, and recovers without 24h quarantine", async () => {
@@ -176,7 +180,7 @@ describe("extension wiring", () => {
 		const notifications: string[] = [];
 		let thinking = "high";
 		const ctx = {
-			mode: "interactive", hasUI: true, model: gemini as unknown,
+			mode: "interactive", agent: { kind: "main" }, hasUI: true, model: gemini as unknown,
 			ui: { setStatus() {}, notify(msg: string) { notifications.push(msg); } },
 			sessionManager: { getSessionId: () => "s3", getBranch: () => [], getLeafId: () => "leaf" },
 			modelRegistry: { getAvailable: () => [muse, opus, gemini], getApiKey: async () => "key" },
@@ -249,7 +253,11 @@ describe("extension wiring", () => {
 		});
 		expect(ctx.model).toBe(gemini);
 		const telemetry = JSON.parse(fs.readFileSync(path.join(home, ".omp", "agent", "smart-router-telemetry.json"), "utf8"));
-		expect(telemetry["antigravity-cli/gemini-4-neon"]?.blockedUntil).toBeUndefined();
+		// Short per-model quarantine (not the old 24h provider block) stops the
+		// next route from rotating to a sibling sharing the same replay wall.
+		const blockedUntil = telemetry["antigravity-cli/gemini-4-neon"]?.blockedUntil;
+		expect(typeof blockedUntil).toBe("number");
+		expect(blockedUntil).toBeLessThanOrEqual(Date.now() + 15 * 60_000 + 5_000);
 
 		// Retry after 1st error re-trims cleanly under the tightened budget (<120KB).
 		const retried = (await fire("context", { type: "context", messages: nextMessages })) as { messages: unknown[] } | undefined;
@@ -278,6 +286,108 @@ describe("extension wiring", () => {
 		const records = fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((r) => r.session === "s3");
 		expect(records.some((r) => r.t === "context_trim" && r.mode === "summarized")).toBe(true);
 		expect(records.filter((r) => r.t === "recover").length).toBe(2);
+	});
+
+	test("account limits survive a scan and skip sibling models; declined switches try the next route", async () => {
+		const { default: smartRouter } = await import("../../src/index.ts");
+		const neon = model("antigravity-cli", "gemini-4-neon", 60);
+		const hydrogen = model("antigravity-cli", "gemini-4-hydrogen", 59);
+		const codex = model("openai-codex", "gpt-6.3-astra", 65);
+		const opus = model("anthropic", "claude-opus-5-5", 60);
+		const attempts: string[] = [];
+		const notices: string[] = [];
+		let available = [neon, hydrogen, codex, opus];
+		let reject = 1;
+		let idle = true;
+		const ctx = {
+			mode: "interactive", agent: { kind: "main" }, hasUI: true, model: neon,
+			ui: { setStatus() {}, notify(msg: string) { notices.push(msg); } },
+			sessionManager: { getSessionId: () => "quota", getBranch: () => [], getLeafId: () => "leaf" },
+			modelRegistry: { getAvailable: () => available, getApiKey: async () => "key" },
+			getContextUsage: () => ({ tokens: 45_000 }),
+			isIdle: () => idle,
+		};
+		const install = () => {
+			const handlers = new Map<string, (event: unknown, context: unknown) => Promise<unknown>>();
+			let command!: (args: string, context: unknown) => Promise<unknown>;
+			smartRouter({
+				on: (name: string, fn: (event: unknown, context: unknown) => Promise<unknown>) => handlers.set(name, fn),
+				registerCommand: (_: string, { handler }: { handler: typeof command }) => { command = handler; },
+				setModel: async (next: typeof neon) => {
+					attempts.push(next.id);
+					if (reject > 0) { reject--; return false; }
+					ctx.model = next;
+					return true;
+				},
+				getThinkingLevel: () => "high",
+				setThinkingLevel() {},
+			} as never);
+			return {
+				fire: (name: string, event: unknown = {}) => handlers.get(name)!(event, ctx),
+				scan: (args = "scan") => command(args, ctx),
+			};
+		};
+		const rateLimit = (active: typeof neon, message: string, status = 429) => ({
+			message: { role: "assistant", provider: active.provider, model: active.id, content: [],
+				stopReason: "error", errorStatus: status, errorMessage: message },
+			toolResults: [],
+		});
+
+		let router = install();
+		await router.fire("session_start");
+		await router.fire("turn_start");
+		await router.fire("turn_end", rateLimit(neon, "Individual quota reached. Resets in 1h16m44s.", 403));
+		expect([...attempts].sort()).toEqual([opus.id, codex.id].sort());
+		expect(ctx.model.id).toBe(attempts[1]!);
+
+		// Re-open the extension in a separate session and scan an active sibling of the exhausted model.
+		router = install();
+		ctx.model = hydrogen;
+		idle = false;
+		const count = attempts.length;
+		await router.scan();
+		expect(attempts).toHaveLength(count);
+		idle = true;
+		await router.scan("pin");
+		await router.scan();
+		expect(attempts).toHaveLength(count);
+		await router.scan("unpin");
+		// A selected model can disappear from the registry without clearing the account's cooldown.
+		available = [neon, codex];
+		reject = 1;
+		await router.scan();
+		expect(ctx.model).toBe(hydrogen);
+		expect(notices.at(-1)).toContain("active model was not changed");
+		await router.scan();
+		expect(ctx.model).toBe(codex);
+
+		// An unscoped 429 is model-local; it doesn't blacklist an entire provider.
+		const codexSibling = model("openai-codex", "gpt-6.1-terra", 56);
+		available.push(codexSibling);
+		await router.fire("turn_start");
+		await router.fire("turn_end", rateLimit(codex, "Too many requests."));
+		expect(ctx.model).toBe(codexSibling);
+
+		// A child reports a shared limit without switching its parent. The existing
+		// child's retry consumes the chain and the next spawn skips the exhausted provider.
+		const spawn = { agent: "explore", modelRole: "smol", patterns: [
+			"openai-codex/gpt-6.1-terra:low", "antigravity-cli/*",
+		] };
+		available.push(opus);
+		expect(await router.fire("before_subagent_spawn", spawn)).toMatchObject({
+			model: ["openai-codex/gpt-6.1-terra:low", expect.stringMatching(/^anthropic\//)],
+		});
+		ctx.agent.kind = "sub";
+		const beforeChildFailure = attempts.length;
+		await router.fire("turn_start");
+		await router.fire("turn_end", rateLimit(codexSibling, "Account quota exhausted. Resets in 3m."));
+		expect(attempts).toHaveLength(beforeChildFailure);
+		ctx.agent.kind = "main";
+		expect(await router.fire("before_subagent_spawn", spawn)).toMatchObject({
+			model: [expect.stringMatching(/^anthropic\//)],
+		});
+		available = available.filter((item) => item !== opus);
+		expect(await router.fire("before_subagent_spawn", spawn)).toMatchObject({ block: true, reason: expect.stringContaining("no usable") });
 		gateway.stop(true);
 	});
 });

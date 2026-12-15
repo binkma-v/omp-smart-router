@@ -135,6 +135,20 @@ export function saveQuotaSnapshot(snapshot: QuotaSnapshot): void {
 	writeJsonAtomic(QUOTA_PATH, snapshot);
 }
 
+function providerCooldownPath(provider: string): string {
+	return path.join(AGENT_DIR, "smart-router-cooldowns", `${encodeURIComponent(provider)}.json`);
+}
+
+export function loadProviderCooldown(provider: string): number {
+	return readJsonSafe<{ until: number }>(providerCooldownPath(provider))?.until ?? 0;
+}
+
+export function saveProviderCooldown(provider: string, until: number): void {
+	const file = providerCooldownPath(provider);
+	const previous = loadProviderCooldown(provider);
+	if (until > previous) writeJsonAtomic(file, { until });
+}
+
 const EMA_ALPHA = 0.25;
 
 const QUARANTINE_DURATION_MS = 24 * 60 * 60 * 1000;

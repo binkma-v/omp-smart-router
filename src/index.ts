@@ -19,16 +19,18 @@ import {
 	readDecisions,
 	routeRecord,
 } from "./decisions.ts";
-import { fetchQuotaSnapshot, formatQuotaReport, trackQuotaUsage } from "./quota.ts";
-import { chooseRoute, evaluateMidTaskEscalation } from "./scorer.ts";
+import { computeProviderQuotaState, fetchQuotaSnapshot, formatQuotaReport, trackQuotaUsage } from "./quota.ts";
+import { chooseRoute, evaluateMidTaskEscalation, type RouteInput } from "./scorer.ts";
 import {
 	CONFIG_PATH,
 	loadConfig,
+	loadProviderCooldown,
 	loadQuotaSnapshot,
 	loadTelemetry,
 	patchConfig,
 	recordJudgeTelemetry,
 	recordTurnTelemetry,
+	saveProviderCooldown,
 	saveQuotaSnapshot,
 	saveTelemetry,
 } from "./storage.ts";
@@ -46,6 +48,27 @@ import {
 } from "./types.ts";
 
 const STATUS_KEY = "smart-router";
+
+interface ActiveSetting {
+	model?: string;
+	effort?: string;
+}
+
+const ACCOUNT_LIMIT = /\b(?:individual|account|subscription|plan|organization)(?:'s)? (?:usage |rate )?(?:quota|limit)\b|\binsufficient_quota\b/i;
+const RATE_LIMIT = /rate[ _-]limit|too many requests|(?:usage limit|quota) (?:reached|exceeded|exhausted)|\binsufficient_quota\b/i;
+const SELECTOR_EFFORT = /:(?:off|minimal|low|medium|high|xhigh|max|persistent|auto|inherit)$/;
+
+function selectorProvider(selector: string): string | undefined {
+	const slash = selector.indexOf("/");
+	return slash > 0 ? selector.slice(0, slash) : undefined;
+}
+
+function quotaResetDelay(message: string): number {
+	const reset = message.match(/\bresets?\s+in\s+(?=\d)(?:(\d+)\s*d\s*)?(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\s*)?(?:(\d+)\s*s)?/i);
+	const seconds = reset ? Number(reset[1] ?? 0) * 86400 + Number(reset[2] ?? 0) * 3600 +
+		Number(reset[3] ?? 0) * 60 + Number(reset[4] ?? 0) : 0;
+	return seconds > 0 ? seconds * 1000 : 20 * 60_000;
+}
 
 function formatDecisionSummary(decision: RouteDecision): string {
 	const { chosen, classification, contextTokens, switchedModel, keptCache } = decision;
@@ -159,13 +182,13 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	// OMP re-runs before_agent_start for the same prompt when a hook changes the model; the
 	// prompt routed here is not classified again until its first turn has started.
 	let routedPrompt: { session: string; prompt: string; at: number } | undefined;
-	let turnModelKey: string | undefined;
+	let turnSetting: ActiveSetting | undefined;
 	const pinnedSessions = new Set<string>();
 	const agyContext = new AntigravityContextManager();
 	// What the router last put in place, to notice changes made outside it (usually /model).
 	let lastApplied: { session: string; model?: string; effort?: string } | undefined;
 
-	const activeSetting = (ctx: ExtensionContext) => ({
+	const activeSetting = (ctx: ExtensionContext): ActiveSetting => ({
 		model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 		effort: ctx.model?.reasoning ? String(pi.getThinkingLevel()) : undefined,
 	});
@@ -216,15 +239,48 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		}
 	};
 
+	const quotaWithCooldowns = (now = Date.now()): QuotaSnapshot => {
+		let providers = quota.providers;
+		const observed = new Map<string, number>();
+		for (const [model, stats] of Object.entries(telemetry)) {
+			const provider = selectorProvider(model);
+			if (provider && (stats.blockedUntil ?? 0) > now && ACCOUNT_LIMIT.test(stats.blockReason ?? "")) {
+				observed.set(provider, Math.max(observed.get(provider) ?? 0, stats.blockedUntil!));
+			}
+		}
+		for (const provider of config.allowedProviders) {
+			const until = Math.max(loadProviderCooldown(provider), observed.get(provider) ?? 0);
+			if (until <= now) continue;
+			if (providers === quota.providers) providers = { ...providers };
+			const state = providers[provider];
+			providers[provider] = {
+				provider,
+				fetchedAt: state?.fetchedAt ?? now,
+				windows: [...(state?.windows ?? []), {
+					id: "account backoff", usedFraction: 1, durationMs: until - now, resetsAt: until,
+				}],
+				pressureMultiplier: 6,
+				exhausted: true,
+				summary: "account rate limited",
+			};
+		}
+		return providers === quota.providers ? quota : { ...quota, providers };
+	};
+
+	const exhaustedProviders = (now: number) => new Set(Object.values(quotaWithCooldowns(now).providers)
+		.filter(({ provider, windows, fetchedAt }) =>
+			computeProviderQuotaState(provider, windows, fetchedAt, now, config.lowUsageHours).exhausted)
+		.map((state) => state.provider));
+
 	const refreshCatalog = (ctx: ExtensionContext, force = false): DiscoveredModel[] => {
 		const now = Date.now();
 		if (!force && catalog.length > 0 && now - lastScanAt < config.scanIntervalMs) {
-			updateQuotaPressure(catalog, config, quota, now);
+			updateQuotaPressure(catalog, config, quotaWithCooldowns(now), now);
 			return catalog;
 		}
 		config = loadConfig();
 		telemetry = loadTelemetry();
-		catalog = scanAvailableModels(ctx.modelRegistry.getAvailable(), config, telemetry, quota, now);
+		catalog = scanAvailableModels(ctx.modelRegistry.getAvailable(), config, telemetry, quotaWithCooldowns(now), now);
 		lastScanAt = now;
 		return catalog;
 	};
@@ -243,12 +299,62 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		ctx.ui.setStatus(STATUS_KEY, text ?? (lastDecision ? formatDecisionSummary(lastDecision) : "router: ready"));
 	};
 
+	const canSwitch = (ctx: ExtensionContext) =>
+		config.enabled && !pinnedSessions.has(ctx.sessionManager.getSessionId());
+
+	const applyRoute = async (input: RouteInput, onDeclined: (decision: RouteDecision) => void) => {
+		let pool = input.catalog;
+		for (;;) {
+			const decision = chooseRoute({ ...input, catalog: pool });
+			if (!decision) return;
+			if (!decision.switchedModel || await pi.setModel(decision.chosen.model)) {
+				if (decision.chosen.model.reasoning) pi.setThinkingLevel(decision.chosen.effort);
+				return decision;
+			}
+			onDeclined(decision);
+			// A model declined by OMP cannot become usable by changing its effort.
+			pool = pool.filter((item) => item.key !== decision.chosen.modelKey);
+		}
+	};
+
+	const recover = async (ctx: ExtensionContext, models: readonly DiscoveredModel[], from: string, reason: string) => {
+		const session = ctx.sessionManager.getSessionId();
+		const prior = lastDecision?.classification;
+		const fallback = await applyRoute({
+			catalog: models.filter((item) => item.key !== from),
+			classification: {
+				...prior,
+				difficulty: taskState?.currentDifficulty ?? prior?.difficulty ?? 3,
+				kind: prior?.kind ?? "qa",
+				outputScale: prior?.outputScale ?? "m",
+				expectedOutputTokens: prior?.expectedOutputTokens ?? OUTPUT_SCALE_TOKENS.m,
+				classifierMs: 0,
+				source: "heuristic",
+				holdCurrent: false,
+			},
+			contextTokens: ctx.getContextUsage()?.tokens ?? 0,
+			requiresImages: taskState?.requiresImages,
+			config,
+		}, (declined) => log({
+			t: "recover", session, from, to: describeCandidate(declined.chosen), reason, applied: false,
+		}));
+		log({ t: "recover", session, from, to: fallback && describeCandidate(fallback.chosen), reason, applied: !!fallback });
+		if (fallback) noteApplied(ctx, fallback.chosen);
+		updateStatus(ctx, fallback ? `router: recovered -> ${fallback.chosen.model.id}:${fallback.chosen.effort}` : "router: no usable fallback");
+		if (ctx.hasUI) {
+			ctx.ui.notify(fallback
+				? `Smart router switched to ${fallback.chosen.modelKey}. Failed requests aren't resent by the router.`
+				: "Smart router found no usable fallback; the active model was not changed.", "warning");
+		}
+		return fallback;
+	};
+
 	const resetReplayState = (ctx: ExtensionContext) => {
 		agyContext.resetSession(ctx.sessionManager.getSessionId());
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
-		if ((ctx.mode as string) === "subagent") return;
+		if (ctx.agent.kind === "sub") return;
 		resetReplayState(ctx);
 		lastDecision = undefined;
 		taskState = undefined;
@@ -261,7 +367,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 
 	for (const resetEvent of ["session_switch", "session_clear", "session_compact", "session_branch", "session_tree"] as const) {
 		pi.on(resetEvent, async (_event, ctx) => {
-			if ((ctx.mode as string) === "subagent") return;
+			if (ctx.agent.kind === "sub") return;
 			resetReplayState(ctx);
 		});
 	}
@@ -312,10 +418,10 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	const routePrompt = async (prompt: string, hasImages: boolean, ctx: ExtensionContext) => {
 		await refreshForRouting();
 		const models = refreshCatalog(ctx);
-		if (models.length === 0) return;
 		const classification = await classifyPrompt(prompt, hasImages, models, config, ctx, previousTasks);
 		const attempt = classification.judgeAttempt;
 		if (attempt) {
+			telemetry = loadTelemetry();
 			recordJudgeTelemetry(telemetry, attempt.model, attempt);
 			saveTelemetry(telemetry);
 			if (!attempt.ok) lastScanAt = 0; // let the next prompt see the cooldown
@@ -330,20 +436,20 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				? rawEffort
 				: undefined;
 
-		return chooseRoute({
-			catalog: lastScanAt ? models : refreshCatalog(ctx),
+		return {
+			catalog: refreshCatalog(ctx),
 			classification,
 			currentModelKey: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 			currentEffort,
 			contextTokens: ctx.getContextUsage()?.tokens ?? 0,
 			requiresImages: hasImages,
 			config,
-		});
+		} satisfies RouteInput;
 	};
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (event.reason !== "prompt") return;
-		if ((ctx.mode as string) === "subagent") return;
+		if (ctx.agent.kind === "sub") return;
 		if (!config.enabled) return;
 
 		const sessionId = ctx.sessionManager.getSessionId();
@@ -364,27 +470,20 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			log({ t: "override", session: sessionId, from, to: before, direction: overrideDirection(catalog, from, before) });
 		}
 
-		const decision = await routePrompt(event.prompt, Boolean(event.images?.length), ctx);
-		if (!decision) return;
+		const input = await routePrompt(event.prompt, Boolean(event.images?.length), ctx);
+		const decision = await applyRoute(input, (declined) => log(routeRecord(sessionId, event.prompt, declined, before, false)));
+		if (!decision) {
+			updateStatus(ctx, "router: no usable model");
+			if (ctx.hasUI) ctx.ui.notify("Smart router found no usable model; the active model was not changed. Use /router quota or /model.", "warning");
+			return;
+		}
 		const { classification, contextTokens } = decision;
-
-		if (decision.switchedModel) {
-			const ok = await pi.setModel(decision.chosen.model);
-			if (!ok) {
-				log(routeRecord(sessionId, event.prompt, decision, before, false));
-				updateStatus(ctx, `router: switch failed -> stayed on ${ctx.model?.id ?? "current"}`);
-				return;
-			}
-		}
-
-		if (decision.chosen.model.reasoning) {
-			pi.setThinkingLevel(decision.chosen.effort);
-		}
 		noteApplied(ctx, decision.chosen);
 		routedPrompt = { session: sessionId, prompt: event.prompt, at: Date.now() };
 		log(routeRecord(sessionId, event.prompt, decision, before, true));
 
 		lastDecision = decision;
+		turnSetting = undefined;
 		taskState = {
 			startedAt: Date.now(),
 			failedTurns: 0,
@@ -404,26 +503,24 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	});
 
 	pi.on("turn_start", async (_event, ctx) => {
-		if ((ctx.mode as string) === "subagent") return;
 		turnStartedAt = Date.now();
 		firstTokenAt = undefined;
 		routedPrompt = undefined;
-		turnModelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+		turnSetting = activeSetting(ctx);
 	});
 
 	pi.on("turn_end", async (event, ctx) => {
-		if ((ctx.mode as string) === "subagent") return;
+		const child = ctx.agent.kind === "sub";
 		const msg = event.message;
 		if (msg.role !== "assistant") return;
 
 		const assistant = msg as AssistantMessage;
 		if (taskState?.active) taskState.lastStopReason = assistant.stopReason;
-		const key =
-			turnModelKey ??
-			(assistant.provider && assistant.model ? `${assistant.provider}/${assistant.model}` : undefined);
+		const key = assistant.provider && assistant.model ? `${assistant.provider}/${assistant.model}` : turnSetting?.model;
+		if (key) turnSetting = { ...turnSetting, model: key };
 
 		const sessionIdForReplay = ctx.sessionManager.getSessionId();
-		const turnModel = ctx.model ?? (assistant.provider ? { provider: assistant.provider, api: assistant.api } : undefined);
+		const turnModel = assistant.provider ? { provider: assistant.provider, api: assistant.api } : ctx.model;
 
 		if (key && assistant.stopReason === "error") {
 			const errMsg = assistant.errorMessage ?? "";
@@ -438,42 +535,20 @@ export default function smartRouter(pi: ExtensionAPI): void {
 					replayErr.limitBytes,
 					config.antigravityReplay.maxReplayBytes,
 				);
-				if (consecutiveErrors >= 2 && config.enabled && !pinnedSessions.has(sessionIdForReplay)) {
-					const healthy = refreshCatalog(ctx, true).filter((m) => !isAntigravityModel(m.model));
-					const fallback = chooseRoute({
-						catalog: healthy,
-						classification: {
-							difficulty: taskState?.currentDifficulty ?? 3,
-							kind: taskState?.kind ?? "qa",
-							outputScale: "m",
-							expectedOutputTokens: OUTPUT_SCALE_TOKENS.m,
-							classifierMs: 0,
-							source: "heuristic",
-						},
-						contextTokens: ctx.getContextUsage()?.tokens ?? 0,
-						requiresImages: taskState?.requiresImages,
-						config: { ...config, switchHysteresis: 0 },
-					});
-					if (fallback) {
-						await pi.setModel(fallback.chosen.model);
-						if (fallback.chosen.model.reasoning) pi.setThinkingLevel(fallback.chosen.effort);
-						noteApplied(ctx, fallback.chosen);
-						log({
-							t: "recover",
-							session: sessionIdForReplay,
-							from: key,
-							to: describeCandidate(fallback.chosen),
-							reason: `repeated antigravity replay limit (${replayErr.actualBytes}B > ${replayErr.limitBytes}B)`,
-						});
-						updateStatus(ctx, `router: recovered -> ${fallback.chosen.model.id}:${fallback.chosen.effort}`);
-						if (ctx.hasUI) {
-							ctx.ui.notify(
-								`Antigravity replay exceeded ${Math.round(replayErr.limitBytes / 1000)}KB twice; switched to ${fallback.chosen.model.id}.`,
-								"warning",
-							);
-						}
-						return;
-					}
+				// Keep the next route from rotating to a sibling Antigravity model
+				// that shares the same replay wall; trim may still fit on retry.
+				telemetry = loadTelemetry();
+				recordTurnTelemetry(telemetry, key, {
+					isError: true,
+					quarantineReason: errMsg.slice(0, 140),
+					quarantineMs: 15 * 60_000,
+				});
+				saveTelemetry(telemetry);
+				lastScanAt = 0;
+				if (!child && consecutiveErrors >= 2 && canSwitch(ctx)) {
+					await recover(ctx, refreshCatalog(ctx, true).filter((m) => !isAntigravityModel(m.model)), key,
+						`repeated antigravity replay limit (${replayErr.actualBytes}B > ${replayErr.limitBytes}B)`);
+					return;
 				}
 				log({
 					t: "recover",
@@ -501,29 +576,17 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				/unknown model|trains on request data|privacy|invalid_request_error|not enabled|model_not_found|permission|unsupported/i.test(
 					errMsg,
 				);
-			const isRateLimit =
-				status === 429 || /rate limit|quota reached|too many requests/i.test(errMsg);
-
-			let quarantineReason: string | undefined;
-			let quarantineMs: number | undefined;
-
-			if (isPolicyBlock) {
-				quarantineReason = errMsg.slice(0, 140) || `HTTP ${status}`;
-				quarantineMs = 24 * 60 * 60 * 1000;
-			} else if (isRateLimit) {
-				quarantineReason = errMsg.slice(0, 140) || "rate limited";
-				// Parse e.g. "Resets in 36m44s" or "Resets in 1h20m" if present, else default 20m.
-				const resetMatch = errMsg.match(/resets?\s+in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?/i);
-				const parsedMs = resetMatch
-					? (Number(resetMatch[1] ?? 0) * 3600 +
-							Number(resetMatch[2] ?? 0) * 60 +
-							Number(resetMatch[3] ?? 0)) *
-						1000
-					: 0;
-				quarantineMs =
-					parsedMs > 0 ? Math.min(6 * 3600_000, Math.max(5 * 60_000, parsedMs)) : 20 * 60_000;
+			const isRateLimit = status === 429 || RATE_LIMIT.test(errMsg);
+			const accountLimit = isRateLimit && ACCOUNT_LIMIT.test(errMsg);
+			const quarantineReason = isRateLimit || isPolicyBlock
+				? errMsg.slice(0, 140) || (isRateLimit ? "rate limited" : `HTTP ${status}`)
+				: undefined;
+			const quarantineMs = isRateLimit ? quotaResetDelay(errMsg) : undefined;
+			if (accountLimit && quarantineMs !== undefined && turnModel?.provider) {
+				saveProviderCooldown(turnModel.provider, Date.now() + quarantineMs);
 			}
 
+			telemetry = loadTelemetry();
 			recordTurnTelemetry(telemetry, key, {
 				isError: true,
 				quarantineReason,
@@ -532,50 +595,19 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			saveTelemetry(telemetry);
 			lastScanAt = 0;
 
-			// Immediately recover the session off the broken/rate-limited model so the next message won't stay stuck.
-			if (quarantineReason) {
-				const healthy = refreshCatalog(ctx, true);
-				const fallback = chooseRoute({
-					catalog: healthy,
-					classification: {
-						difficulty: taskState?.currentDifficulty ?? 3,
-						kind: taskState?.kind ?? "qa",
-						outputScale: "m",
-						expectedOutputTokens: OUTPUT_SCALE_TOKENS.m,
-						classifierMs: 0,
-						source: "heuristic",
-					},
-					contextTokens: ctx.getContextUsage()?.tokens ?? 0,
-					requiresImages: taskState?.requiresImages,
-					config: { ...config, switchHysteresis: 0 },
-				});
-				if (fallback) {
-					await pi.setModel(fallback.chosen.model);
-					if (fallback.chosen.model.reasoning) {
-						pi.setThinkingLevel(fallback.chosen.effort);
-					}
-					noteApplied(ctx, fallback.chosen);
-					log({
-						t: "recover", session: ctx.sessionManager.getSessionId(), from: key,
-						to: describeCandidate(fallback.chosen), reason: quarantineReason,
-					});
-					updateStatus(ctx, `router: recovered -> ${fallback.chosen.model.id}:${fallback.chosen.effort}`);
+			// The child's native retry engine owns its ordered fallback chain.
+			if (!child) {
+				if (quarantineReason) {
+					const models = refreshCatalog(ctx, true);
+					if (canSwitch(ctx)) await recover(ctx, models, key, quarantineReason);
 				}
-				if (ctx.hasUI) {
-					const mins = Math.round((quarantineMs ?? 0) / 60_000);
-					const durLabel = mins >= 120 ? `${Math.round(mins / 60)}h` : `${mins}m`;
-					ctx.ui.notify(
-						`Smart router quarantined ${key} for ${durLabel} and switched to ${fallback?.chosen.model.id ?? "fallback"}.`,
-						"warning",
-					);
-				}
+				void triggerQuotaRefresh();
 			}
-
-			void triggerQuotaRefresh();
 			return;
 		}
 
 		agyContext.noteTurnCompleted(sessionIdForReplay, turnModel, assistant.stopReason !== "aborted");
+		if (child) return;
 
 		const now = Date.now();
 		const outputTokens = assistant.usage?.output ?? 0;
@@ -583,6 +615,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		const ttftMs = turnStartedAt && firstTokenAt ? firstTokenAt - turnStartedAt : undefined;
 		const streamMs = turnStartedAt ? now - (firstTokenAt ?? turnStartedAt) : 0;
 		if (key && outputTokens >= 25 && streamMs > 300) {
+			telemetry = loadTelemetry();
 			recordTurnTelemetry(telemetry, key, { tps: outputTokens / (streamMs / 1000), ttftMs });
 			saveTelemetry(telemetry);
 		}
@@ -615,7 +648,8 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		await refreshForRouting();
 		const models = refreshCatalog(ctx);
 		const currentModelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-		const escalatedDecision = chooseRoute({
+		const effortBefore = pi.getThinkingLevel();
+		const escalatedDecision = await applyRoute({
 			catalog: models,
 			classification: {
 				...lastDecision?.classification,
@@ -639,19 +673,15 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			requiresImages: taskState.requiresImages,
 			// Bypass anti-flapping hysteresis during an explicit mid-task escalation.
 			config: { ...config, switchHysteresis: 0 },
-		});
+		}, (declined) => log({
+			t: "escalate", session: ctx.sessionManager.getSessionId(), trigger: signal.trigger, detail: signal.detail,
+			ctx: contextTokens, changed: false, applied: false, from: currentModelKey, to: describeCandidate(declined.chosen),
+		}));
 
 		if (!escalatedDecision) return;
 
 		const changed = escalatedDecision.switchedModel ||
-			(escalatedDecision.chosen.model.reasoning && pi.getThinkingLevel() !== escalatedDecision.chosen.effort);
-		if (escalatedDecision.switchedModel) {
-			const ok = await pi.setModel(escalatedDecision.chosen.model);
-			if (!ok) return;
-		}
-		if (changed && escalatedDecision.chosen.model.reasoning) {
-			pi.setThinkingLevel(escalatedDecision.chosen.effort);
-		}
+			(escalatedDecision.chosen.model.reasoning && effortBefore !== escalatedDecision.chosen.effort);
 
 		log({
 			t: "escalate", session: ctx.sessionManager.getSessionId(), trigger: signal.trigger, detail: signal.detail,
@@ -681,44 +711,73 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	});
 
 	pi.on("message_update", async (_event, ctx) => {
-		if ((ctx.mode as string) === "subagent") return;
+		if (ctx.agent.kind === "sub") return;
 		if (turnStartedAt && firstTokenAt === undefined) firstTokenAt = Date.now();
 	});
 
-	// Subagents spawned during an easy turn take the cheap route; hard turns, configured roles
-	// (smol, plan, ...) and explicitly requested models are left to OMP.
 	pi.on("before_subagent_spawn", async (event, ctx) => {
-		if (!config.enabled || !taskState?.active || !lastDecision) return;
+		if (!config.enabled) return;
+		await refreshForRouting();
+		const models = refreshCatalog(ctx, true);
+		if (!config.enabled) return;
+
 		const spawn = event as { patterns?: string[]; modelRole?: string; agent?: string };
-		if (spawn.patterns?.length) return;
-		if (spawn.modelRole !== undefined && spawn.modelRole !== "default" && spawn.modelRole !== "task") return;
-		const classification = lastDecision.classification;
-		if (classification.difficulty > FREE_MAX_DIFFICULTY) return;
-		const route = chooseRoute({
-			catalog: refreshCatalog(ctx),
-			classification: { ...classification, holdCurrent: false, continued: false, stepDown: false },
-			contextTokens: 0,
-			config,
+		const prior = taskState?.active ? lastDecision?.classification : undefined;
+		const difficulty = prior?.difficulty ?? 3;
+		const now = Date.now();
+		const exhausted = exhaustedProviders(now);
+
+		// Preserve the configured selectors and their effort when healthy. Only append
+		// one fallback per other provider: another model on a full account won't help.
+		const selectors = spawn.patterns ?? [];
+		const active = activeSetting(ctx).model;
+		const prefersCheap = prior && difficulty <= FREE_MAX_DIFFICULTY &&
+			(!spawn.modelRole || spawn.modelRole === "default" || spawn.modelRole === "task");
+		const preferred = selectors.length || prefersCheap || !active ? selectors : [active];
+		const usable = preferred.filter((selector) => {
+			const key = selector.replace(SELECTOR_EFFORT, "");
+			const provider = selectorProvider(key);
+			return (!provider || (!exhausted.has(provider) && loadProviderCooldown(provider) <= now)) &&
+				(telemetry[key]?.blockedUntil ?? 0) <= now;
 		});
-		if (!route) return;
-		const { chosen } = route;
+		const represented = new Set(usable.map(selectorProvider));
+		let pool = models.filter((item) => !represented.has(item.model.provider));
+		const first = usable[0];
+		let firstFallback: RouteDecision["chosen"] | undefined;
+		for (;;) {
+			const route = chooseRoute({
+				catalog: pool,
+				classification: {
+					difficulty, kind: prior?.kind ?? "code", outputScale: "m",
+					expectedOutputTokens: OUTPUT_SCALE_TOKENS.m, classifierMs: 0, source: "heuristic",
+				},
+				contextTokens: 0,
+				requiresImages: spawn.modelRole === "vision",
+				config,
+			});
+			if (!route) break;
+			const { chosen } = route;
+			firstFallback ??= chosen;
+			usable.push(chosen.model.reasoning ? `${chosen.modelKey}:${chosen.effort}` : chosen.modelKey);
+			pool = pool.filter((item) => item.model.provider !== chosen.model.provider);
+		}
+		if (!usable.length) {
+			return { block: true, reason: "Smart router found no usable subagent model. Check /router quota." };
+		}
 		log({
 			t: "subagent", session: ctx.sessionManager.getSessionId(), agent: spawn.agent, role: spawn.modelRole,
-			d: classification.difficulty, to: describeCandidate(chosen),
+			d: difficulty, to: first ? { model: first } : firstFallback && describeCandidate(firstFallback),
 		});
-		return {
-			model: chosen.model.reasoning ? `${chosen.modelKey}:${chosen.effort}` : chosen.modelKey,
-			note: `router: easy turn d${classification.difficulty}`,
-		};
+		return { model: usable, note: `router: d${difficulty} · ${usable.length} model option${usable.length === 1 ? "" : "s"}` };
 	});
 
 	pi.on("agent_end", async (_event, ctx) => {
-		if ((ctx.mode as string) === "subagent" || !taskState?.active || !lastDecision) return;
+		if (ctx.agent.kind === "sub" || !taskState?.active || !lastDecision) return;
 		taskState.active = false;
 		log({
 			t: "outcome",
 			session: ctx.sessionManager.getSessionId(),
-			...activeSetting(ctx),
+			...(turnSetting ?? activeSetting(ctx)),
 			d: taskState.currentDifficulty,
 			toolTurns: taskState.toolTurns,
 			failedTurns: taskState.failedTurns ?? 0,
@@ -782,18 +841,26 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			if (cmd === "quota") {
 				await triggerQuotaRefresh();
 				refreshCatalog(ctx, true);
-				ctx.ui.notify(formatQuotaReport(quota, config.allowedProviders, Date.now(), config.lowUsageHours), "info");
+				ctx.ui.notify(formatQuotaReport(quotaWithCooldowns(), config.allowedProviders, Date.now(), config.lowUsageHours), "info");
 				return;
 			}
 
 			if (cmd === "scan") {
 				await triggerQuotaRefresh();
 				const scanned = refreshCatalog(ctx, true);
-				const freeKeys = scanned.filter((m) => m.isFree).map((m) => m.key);
+				const freeKeys = scanned.filter((m) => m.isFree && !m.quotaExhausted).map((m) => m.key);
 				ctx.ui.notify(
-					`Scanned ${scanned.length} models across ${config.allowedProviders.length} providers. Free/promo (${freeKeys.length}): ${freeKeys.join(", ") || "none"}`,
+					`Scanned ${scanned.length} models. Free/promo with quota (${freeKeys.length}): ${freeKeys.join(", ") || "none"}`,
 					"info",
 				);
+				const current = activeSetting(ctx).model;
+				if (current && ctx.model && canSwitch(ctx) && ctx.isIdle()) {
+					const now = Date.now();
+					if ((telemetry[current]?.blockedUntil ?? 0) > now ||
+						exhaustedProviders(now).has(ctx.model.provider)) {
+						await recover(ctx, scanned, current, "current model unavailable after scan");
+					}
+				}
 				return;
 			}
 
@@ -815,7 +882,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 					ctx.ui.notify("Usage: /router dryrun <prompt>", "warning");
 					return;
 				}
-				const decision = await routePrompt(sample, false, ctx);
+				const decision = chooseRoute(await routePrompt(sample, false, ctx));
 				if (!decision) {
 					ctx.ui.notify("No eligible models found.", "warning");
 					return;
@@ -841,7 +908,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 					config,
 					pinnedSessions.has(sessionId),
 					scanned,
-					quota,
+					quotaWithCooldowns(),
 					lastDecision,
 					agyContext.getLastStats(sessionId),
 				),

@@ -20,7 +20,7 @@ An extension for [omp](https://github.com/can1357/oh-my-pi) that picks **the mod
 | ♻️ **KV-cache aware** | Cache savings break ties within the eligible pool; a long context alone does not rule out a free route. |
 | 🧩 **Easy asides stay put** | A quick question inside hard work keeps the current model. Easy subagents go cheap. |
 | 🚀 **Mid-task escalation** | Tool errors, long-running easy tasks or context growth trigger one reassessment. |
-| 🛡️ **Failover** | Blocked or rate-limited models are quarantined, and the turn goes elsewhere. |
+| 🛡️ **Failover** | Blocked models and exhausted accounts are skipped. A successful fallback changes the active model without resending the failed request. |
 | 🆓 **Free and promo models** | Rescanned every 10 min and preferred for d1–d3 when healthy, capable, and large enough for the request. Models that train on your data are off by default. |
 | 📝 **Decision log** | Every route, override and outcome is logged locally. `/router log` summarizes them. |
 
@@ -70,7 +70,7 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 | `/router quota` | Refresh 5h / 7d / monthly usage |
 | `/router dryrun <prompt>` | Where a prompt would go, without sending it |
 | `/router log [days]` | Summary of recent decisions |
-| `/router scan` | Rescan models and quotas now |
+| `/router scan` | Refresh models and quotas; switch an unavailable active model when idle and unpinned |
 | `/router pin` · `unpin` | Lock the model for this session |
 | `/router on` · `off` | Turn routing on or off |
 
@@ -137,7 +137,7 @@ Optional. Put only the keys you want to change in `~/.omp/agent/smart-router.jso
   - other providers use list prices;
   - free models have no token cost.
 - **Spare quota:** a provider below 0.9 pressure takes d2–d4 work one level up.
-- **Easy aside** after a d4+ task: an independent d1–d2 question keeps the current model and effort without replacing the task. A new implementation does replace it. Default/`task` subagents on d1–d3 use the cheaper route.
+- **Easy aside** after a d4+ task: an independent d1–d2 question keeps the current model and effort without replacing the task. A new implementation does replace it. Unconfigured default/`task` subagents on d1–d3 start on the cheaper route. Subagents keep usable configured choices first and get backup providers for OMP's native retry.
 - **Hysteresis** stops the router flapping between similar models.
 
 </details>
@@ -154,8 +154,9 @@ Optional. Put only the keys you want to change in `~/.omp/agent/smart-router.jso
   - weekly forecasts use the last 24 h of usage;
   - a 5h window at 96% or more, or an explicit rate limit, always wins.
 - **Failover:**
-  - 400/403/404 and privacy errors quarantine a model for 24 h;
-  - a 429 quarantines it until the reset time, between 5 min and 6 h.
+  - policy errors quarantine the affected model for 24 h;
+  - rate limits quarantine the model until the reported reset (20 min if no reset is reported); explicit account or plan limits also block other models on that provider;
+  - scanning does not clear an active cooldown or resend a failed request.
 
 </details>
 
@@ -166,6 +167,7 @@ Everything stays in `~/.omp/agent/` with `0600` permissions:
 - `smart-router.json`: config
 - `smart-router-telemetry.json`: speed, errors, quarantines
 - `smart-router-quota.json`: quota cache
+- `smart-router-cooldowns/`: provider account cooldowns observed from failed requests
 - `smart-router-decisions.jsonl`: decision log, with the first 120 characters of each prompt. It rotates at 5 MB; set `"decisionLog": false` to turn it off.
 
 ## 🧪 Development

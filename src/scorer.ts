@@ -102,9 +102,8 @@ function evaluateCandidate(
 		(classification.expectedOutputTokens + latencyThinkingTokens) / Math.max(10, item.effectiveTps);
 
 	// 3. Normalized cost components so latency, prefill waste, output tokens, and 5h/7d quota are comparable.
-	// Apply live 5h/7d quota pressure (free models stay immune unless the account itself is exhausted).
-	const effectiveQuotaPressure = item.isFree && !item.quotaExhausted ? 1.0 : item.quotaPressure;
-	const exhaustedPenalty = item.quotaExhausted ? 25 : 0;
+	// Exhausted accounts are filtered before scoring; usable free models incur no quota pressure.
+	const effectiveQuotaPressure = item.isFree ? 1.0 : item.quotaPressure;
 	// Subscription tokens are paid in quota: scarcer models and tighter windows cost more per token.
 	const quotaPerToken = item.profile.quotaWeight * effectiveQuotaPressure;
 
@@ -147,7 +146,7 @@ function evaluateCandidate(
 
 	const freeWeight = config.modelOverrides[item.key]?.freeWeight ?? 1;
 	const priority = item.isFree && classification.difficulty <= FREE_MAX_DIFFICULTY &&
-		intelligence >= requiredIntelligence && !item.quotaExhausted && item.recentErrorPenalty === 0 &&
+		intelligence >= requiredIntelligence && item.recentErrorPenalty === 0 &&
 		Number.isFinite(freeWeight) && freeWeight > 0 ? freeWeight : 1;
 	const totalScore = (
 		latencyTerm +
@@ -155,7 +154,6 @@ function evaluateCandidate(
 		outputTerm +
 		quotaTerm +
 		item.recentErrorPenalty +
-		exhaustedPenalty +
 		failurePenalty -
 		freeExploreBonus
 	) / priority;
@@ -215,8 +213,8 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 
 	const minIntelligence = DIFFICULTY_MIN_INTELLIGENCE[classification.difficulty];
 	const requiredWindow = Math.max(8192, contextTokens + classification.expectedOutputTokens);
-	const pool = catalog.filter(({ model }) =>
-		model.contextWindow >= requiredWindow && (!input.requiresImages || model.input?.includes("image")),
+	const pool = catalog.filter(({ model, quotaExhausted }) =>
+		!quotaExhausted && model.contextWindow >= requiredWindow && (!input.requiresImages || model.input?.includes("image")),
 	);
 
 	const allCandidates: CandidateEvaluation[] = [];
@@ -252,7 +250,7 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 	if (allCandidates.length === 0) return undefined;
 
 	const healthyKeys = new Set(pool
-		.filter((item) => !item.quotaExhausted && item.recentErrorPenalty === 0)
+		.filter((item) => item.recentErrorPenalty === 0)
 		.map((item) => item.key));
 	const healthy = allCandidates.filter((c) => healthyKeys.has(c.modelKey));
 	const available = healthy.length ? healthy : allCandidates;

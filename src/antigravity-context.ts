@@ -231,7 +231,7 @@ function measureWrappedMessageBytes(msg: GenericMessage): number {
 	const roleTag = msg.role === "toolResult" ? "tool_result" : msg.role;
 	const attrs =
 		msg.role === "toolResult"
-			? ` id=${JSON.stringify(msg.toolCallId ?? "")} name=${JSON.stringify(msg.toolName ?? "")} error=${Boolean(msg.isError)}`
+			? ` id=${JSON.stringify(msg.toolCallId ?? "")} name=${JSON.stringify(msg.toolName ?? "")} error=${String(msg.isError)}`
 			: "";
 	let bytes = utf8Bytes(`<${roleTag}${attrs}>`) + 2 + utf8Bytes(`</${roleTag}>`) + 2;
 
@@ -975,14 +975,13 @@ export class AntigravityContextManager {
 		);
 
 		// 1. Check whether an existing prefix lock still matches the raw prefix.
-		const lockedView = state.forceRetrimBudget ? undefined : this.applyLockIfMatching(messages, state.prefixLock);
+		let lockedView = state.forceRetrimBudget ? undefined : this.applyLockIfMatching(messages, state.prefixLock);
 		if (state.prefixLock && !lockedView) {
 			// History was edited/branched/compacted underneath us; drop stale lock.
 			state.prefixLock = undefined;
 			state.liveSession = false;
 		}
-
-		const activeView = lockedView ?? messages;
+		let activeView = lockedView ?? messages;
 		const lastAssistant = activeView.findLast((m) => m.role === "assistant");
 		const continuousOnAntigravity =
 			state.liveSession &&
@@ -992,6 +991,14 @@ export class AntigravityContextManager {
 				lastAssistant.api === "antigravity-acp" ||
 				hasAntigravityCheckpoint(lastAssistant) ||
 				(lastAssistant.provider === undefined && lastAssistant.api === undefined));
+
+		if (!continuousOnAntigravity && lockedView && measureAntigravityReplayBytes(lockedView) > ANTIGRAVITY_HARD_REPLAY_BYTES - 8_000) {
+			// Oversized locked view is unsafe if OMP falls back to a fresh replay;
+			// in live resume mode OMP only sends the delta, so the lock stays.
+			state.prefixLock = undefined;
+			lockedView = undefined;
+			activeView = messages;
+		}
 
 		// 2. If we are already in a live Antigravity session (resume mode), keep exact prefix so OMP resumes up to 1M!
 		if (continuousOnAntigravity) {
@@ -1050,28 +1057,33 @@ export class AntigravityContextManager {
 			// and condense only the delta slice!
 			const condensedDelta = await this.condenseSegment(sessionId, delta, targetBytes, cfg, summarize, signal);
 			const combined = [...cloneMessages(activeView.slice(0, lastCheckpointIdx + 1)), ...condensedDelta.messages];
-			const afterDeltaBytes = measureAntigravityReplayBytes(condensedDelta.messages);
-			state.prefixLock = {
-				sourceFingerprints: messages.map(fingerprintMessage),
-				emittedPrefix: cloneMessages(combined),
-				mode: condensedDelta.mode,
-				beforeBytes: deltaBytes,
-				afterBytes: afterDeltaBytes,
-			};
-			const stats: TrimStats = {
-				mode: condensedDelta.mode,
-				scope: "delta",
-				beforeBytes: deltaBytes,
-				afterBytes: afterDeltaBytes,
-				prunedThinking: condensedDelta.prunedThinking,
-				prunedToolResults: condensedDelta.prunedToolResults,
-				prunedToolCalls: condensedDelta.prunedToolCalls,
-				summarizedMessages: condensedDelta.summarizedMessages,
-				summarizerModel: condensedDelta.summarizerModel,
-				reusedLock: false,
-			};
-			state.lastStats = stats;
-			return { messages: combined, stats };
+			const combinedBytes = measureAntigravityReplayBytes(combined);
+			// Preserving the prefix is only safe when the whole returned array fits
+			// even if OMP's checkpoint digest no longer matches (pruning/shake) and
+			// it falls back to a fresh replay. Otherwise condense everything below.
+			if (combinedBytes <= targetBytes) {
+				state.prefixLock = {
+					sourceFingerprints: messages.map(fingerprintMessage),
+					emittedPrefix: cloneMessages(combined),
+					mode: condensedDelta.mode,
+					beforeBytes: viewBytes,
+					afterBytes: combinedBytes,
+				};
+				const stats: TrimStats = {
+					mode: condensedDelta.mode,
+					scope: "delta",
+					beforeBytes: viewBytes,
+					afterBytes: combinedBytes,
+					prunedThinking: condensedDelta.prunedThinking,
+					prunedToolResults: condensedDelta.prunedToolResults,
+					prunedToolCalls: condensedDelta.prunedToolCalls,
+					summarizedMessages: condensedDelta.summarizedMessages,
+					summarizerModel: condensedDelta.summarizerModel,
+					reusedLock: false,
+				};
+				state.lastStats = stats;
+				return { messages: combined, stats };
+			}
 		}
 
 		// 3b. Fresh replay (no prior checkpoint, or checkpoint restore previously failed).
