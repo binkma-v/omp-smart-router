@@ -1,4 +1,5 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
+import { ALLOWANCE_PROVIDER, allowanceQuotaWeight } from "./allowance.ts";
 import { computeProviderQuotaState } from "./quota.ts";
 import {
 	type DiscoveredModel,
@@ -395,6 +396,11 @@ export function updateQuotaPressure(
 			item.quotaPressure = 1;
 			item.quotaExhausted = false;
 			continue;
+		}
+		// Per-model dollar allowance (and peak pricing) decides how scarce each model's tokens are.
+		const entry = item.model.provider === ALLOWANCE_PROVIDER ? snapshot.allowances?.models[item.model.id] : undefined;
+		if (entry && typeof config.modelOverrides[item.key]?.quotaWeight !== "number") {
+			item.profile.quotaWeight = allowanceQuotaWeight(entry, config.opencodeGoPlan, now) ?? item.profile.quotaWeight;
 		}
 		const state = states.get(item.model.provider);
 		item.quotaPressure = state?.pressureMultiplier ?? 1;

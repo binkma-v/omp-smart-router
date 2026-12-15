@@ -19,6 +19,7 @@ import {
 	readDecisions,
 	routeRecord,
 } from "./decisions.ts";
+import { ALLOWANCE_PROVIDER, ALLOWANCE_TTL_MS, fetchGoAllowances } from "./allowance.ts";
 import { computeProviderQuotaState, fetchQuotaSnapshot, formatQuotaReport, trackQuotaUsage } from "./quota.ts";
 import { chooseRoute, evaluateMidTaskEscalation, type RouteInput } from "./scorer.ts";
 import {
@@ -206,8 +207,18 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	const triggerQuotaRefresh = (): Promise<void> => {
 		if (quotaRefreshInFlight) return quotaRefreshInFlight;
 
-		quotaRefreshInFlight = fetchQuotaSnapshot(undefined, config.lowUsageHours)
-			.then((next) => {
+		const allowancesDue = config.allowedProviders.includes(ALLOWANCE_PROVIDER) &&
+			Date.now() - (quota.allowances?.fetchedAt ?? 0) >= ALLOWANCE_TTL_MS;
+		quotaRefreshInFlight = Promise.all([
+			fetchQuotaSnapshot(undefined, config.lowUsageHours),
+			allowancesDue ? fetchGoAllowances() : undefined,
+		])
+			.then(([next, allowances]) => {
+				if (allowances) {
+					quota = { ...quota, allowances };
+					saveQuotaSnapshot(quota);
+					lastScanAt = 0;
+				}
 				if (
 					next &&
 					(Object.keys(next.providers).length > 0 || (next.gatewayModelIds?.length ?? 0) > 0)

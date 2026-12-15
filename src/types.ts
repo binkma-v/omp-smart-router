@@ -148,9 +148,37 @@ export interface ProviderQuotaState {
 	summary: string;
 }
 
+export type GoPlan = "go" | "go-plus" | "go-teams";
+
+/** Subset of OpenCode's price-multiplier condition language: UTC weekday/hour windows. */
+export interface AllowanceCondition {
+	utc_days?: { in: string[] };
+	utc_hours?: { gte?: string; lt?: string };
+	all?: AllowanceCondition[];
+	any?: AllowanceCondition[];
+}
+
+/** One OpenCode Go model: list prices per 1M tokens and the dollar allowance each plan grants for it. */
+export interface GoAllowanceEntry {
+	input: number;
+	cacheRead: number;
+	output: number;
+	/** Monthly list-price USD of usage per plan (`go`, `go-plus`, `go-teams`). */
+	monthly: Record<string, number>;
+	/** Peak-pricing windows; the matching factors multiply every price. */
+	multipliers?: Array<{ when: AllowanceCondition; factor: number }>;
+}
+
+export interface GoAllowanceTable {
+	fetchedAt: number;
+	models: Record<string, GoAllowanceEntry>;
+}
+
 export interface QuotaSnapshot {
 	updatedAt: number;
 	providers: Record<string, ProviderQuotaState>;
+	/** OpenCode Go per-model allowance table, refreshed every few hours. */
+	allowances?: GoAllowanceTable;
 	/** Authoritative list of `${provider}/${id}` served by auth-gateway `/v1/models`, when using a gateway. */
 	gatewayModelIds?: string[];
 }
@@ -269,6 +297,8 @@ export interface RouterConfig {
 	 * token cost is quota weight x live quota pressure instead.
 	 */
 	subscriptionProviders: string[];
+	/** OpenCode Go plan: sets each model's monthly dollar allowance (default: "go"). */
+	opencodeGoPlan: GoPlan;
 	/** Append every routing decision and task outcome to the local decision log. */
 	decisionLog: boolean;
 	/** Re-scan interval for dynamic model & free-tier discovery (ms). */

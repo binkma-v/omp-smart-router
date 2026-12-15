@@ -99,7 +99,12 @@ export function trackQuotaUsage(previous: QuotaSnapshot, next: QuotaSnapshot, qu
 		});
 		providers[provider] = computeProviderQuotaState(provider, windows, state.fetchedAt, Date.now(), quiet);
 	}
-	return { ...next, providers, gatewayModelIds: next.gatewayModelIds ?? previous.gatewayModelIds };
+	return {
+		...next,
+		providers,
+		gatewayModelIds: next.gatewayModelIds ?? previous.gatewayModelIds,
+		allowances: next.allowances ?? previous.allowances,
+	};
 }
 
 function evaluateWindowPressure(w: QuotaWindowSnapshot, now: number, fetchedAt: number, quiet?: LowUsageHours):
