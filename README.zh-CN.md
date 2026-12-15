@@ -17,20 +17,20 @@
 | :--- | :--- |
 | 🎯 **难度优先** | 判断模型给每条请求打 d1–d5，模型先要达到 OMP 智力分的门槛，才比较成本 |
 | 📊 **按套餐计价** | 订阅的 token 成本 = 额度权重 × 实时 5h/7d 压力；额度有富余时，自动升一档 |
-| ♻️ **保护 KV 缓存** | 上下文很长时，简单请求留在当前模型，不切换，避免整段历史重新 prefill |
+| ♻️ **保护 KV 缓存** | 在符合条件的候选模型之间考虑缓存收益；长上下文本身不排除免费模型 |
 | 🧩 **插队的小问题不换模型** | 难任务中间插一个简单问题，保持当前模型；简单的 subagent 用便宜模型 |
 | 🚀 **中途升级** | 工具反复报错、简单任务一直跑不完、上下文大幅增长时，重新评估一次 |
 | 🛡️ **故障切换** | 被拦截或被限流的模型自动隔离，这一轮马上换别的模型 |
-| 🆓 **免费和限免模型** | 每 10 分钟重新扫描，用于 d1–d2；会拿数据训练的模型默认不用 |
+| 🆓 **免费和限免模型** | 每 10 分钟重新扫描，d1–d3 优先选健康、能力达标且装得下请求的免费模型；会拿数据训练的模型默认不用 |
 | 📝 **决策日志** | 每次路由、手动改动和结果都记在本地，`/router log` 查看汇总 |
 
 ## 🗺️ 路由一览
 
 | | 难度 | 最低智力分 | 最低 effort | 典型选择\* |
 | :---: | :--- | :---: | :---: | :--- |
-| 🟢 | **d1** 琐碎 | 15 | low | 最快的免费模型 |
+| 🟢 | **d1** 琐碎 | 15 | low | 免费模型 |
 | 🟢 | **d2** 常规 | 25 | low | 免费模型 |
-| 🟡 | **d3** 多个相互依赖的步骤 | 38 | medium | 套餐模型（如 Sonnet · high） |
+| 🟡 | **d3** 多个相互依赖的步骤 | 38 | medium | 优先达标的免费模型，否则选达标的付费模型 |
 | 🟠 | **d4** 需要权衡取舍 | 50 | high | 顶级模型（如 Gemini Neon · high） |
 | 🟣 | **d5** 原创性推理 | 58 | xhigh | 最强的顶级模型 |
 
@@ -83,7 +83,7 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
   "allowedProviders": ["anthropic", "openai-codex", "antigravity-cli", "opencode-go", "meta"],
   "lowUsageHours": { "timeZone": "America/Los_Angeles", "startHour": 0, "endHour": 7, "weight": 0.2 },
   "modelOverrides": {
-    "meta/muse-ember-1.1": { "free": true },
+    "meta/muse-ember-1.1": { "free": true, "freeWeight": 1.5 },
     "antigravity-cli/gemini-4-argon": { "disabled": true }
   }
 }
@@ -98,14 +98,14 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 | `subscriptionProviders` | 同上 | 按套餐额度计价，不看标价 |
 | `classifierModels` | `[]`，即自动 | 优先尝试的判断模型 |
 | `allowTrainingModels` | `false` | 是否允许会拿请求训练的 `*-contributor` 模型 |
-| `cacheKeepContextTokens` | `16000` | 超过这个长度，简单请求留在当前模型 |
+| `cacheKeepContextTokens` | `16000` | 超过这个长度，在合格候选中更倾向于保留 d1–d2 的缓存 |
 | `switchHysteresis` | `0.14` | 切换模型所需的最小收益 |
 | `freeModelEffort` | `"max"` | 免费模型使用的 effort |
 | `lowUsageHours` | 不设 | 这些夜间时段按较低需求预测额度 |
 | `midTaskEscalation` | 3 轮简单任务 · 2 次工具错误 · 增长 14k · 每条请求最多 1 次 | 中途升级的触发条件 |
 | `weights` | latency 1.0 · prefill 1.4 · output 0.9 · quota 0.75 | 各项成本的权重 |
 | `decisionLog` | `true` | 记录本地决策日志 |
-| `modelOverrides` | `{}` | 按模型覆盖：`intelligence`、`baseTps`、`quotaWeight`、`disabled`、`free` |
+| `modelOverrides` | `{}` | 按模型覆盖：`intelligence`、`baseTps`、`quotaWeight`、`disabled`、`free`、`freeWeight`（默认 1，越高越优先选达标的免费模型） |
 
 </details>
 
@@ -137,7 +137,7 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
   - 其他 provider 按标价计；
   - 免费模型不计 token 成本。
 - **额度有富余**：某个 provider 的额度压力低于 0.9 时，d2–d4 的任务升一档。
-- **插队的小问题**：最近四轮内有 d4 以上的任务时，简单问题保持当前模型和 effort；default/`task` 类型的 subagent 用便宜模型。
+- **插队的小问题**：d4 以上的任务后，独立的 d1–d2 问答不换模型，也不覆盖待继续的任务；新的实现任务会覆盖。d1–d3 的 default/`task` subagent 走更便宜的路由。
 - **迟滞阈值**：防止在几个分数接近的模型之间来回切换。
 
 </details>

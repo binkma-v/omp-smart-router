@@ -1,5 +1,13 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import {
+	AntigravityContextManager,
+	createDefaultSummarizer,
+	type GenericMessage,
+	isAntigravityModel,
+	parseReplayLimitError,
+	type TrimStats,
+} from "./antigravity-context.ts";
 import { scanAvailableModels, updateQuotaPressure } from "./catalog.ts";
 import { classifyPrompt, type PreviousTask } from "./classifier.ts";
 import {
@@ -71,12 +79,29 @@ function formatModelsTable(catalog: readonly DiscoveredModel[]): string {
 	return lines.join("\n");
 }
 
+function formatTrimSummary(stats: TrimStats): string {
+	const beforeK = `${(stats.beforeBytes / 1000).toFixed(1)}KB`;
+	const afterK = `${(stats.afterBytes / 1000).toFixed(1)}KB`;
+	const details: string[] = [];
+	if (stats.prunedThinking > 0) details.push(`${stats.prunedThinking} thinking`);
+	if (stats.prunedToolResults > 0) details.push(`${stats.prunedToolResults} tool outputs`);
+	if (stats.prunedToolCalls > 0) details.push(`${stats.prunedToolCalls} tool args`);
+	if (stats.summarizedMessages > 0) {
+		const via = stats.summarizerModel ? ` via ${stats.summarizerModel}` : " (extractive)";
+		details.push(`${stats.summarizedMessages} older msgs summarized${via}`);
+	}
+	const scope = stats.scope === "delta" ? "delta " : "";
+	const tail = details.length > 0 ? ` [${details.join(", ")}]` : "";
+	return `Antigravity ${scope}replay ${stats.mode}: ${beforeK} -> ${afterK}${tail}`;
+}
+
 function formatStatusReport(
 	config: RouterConfig,
 	pinned: boolean,
 	catalog: readonly DiscoveredModel[],
 	quota: QuotaSnapshot,
 	lastDecision: RouteDecision | undefined,
+	lastTrim?: TrimStats,
 ): string {
 	const freeList = catalog.filter((m) => m.isFree).map((m) => m.key);
 	const lines = [
@@ -108,6 +133,14 @@ function formatStatusReport(
 			);
 		}
 	}
+	if (config.antigravityReplay.enabled) {
+		const capK = `${Math.round(config.antigravityReplay.maxReplayBytes / 1000)}KB`;
+		lines.push(
+			lastTrim
+				? `Antigravity replay guard: ON (cap ${capK}; last: ${formatTrimSummary(lastTrim)})`
+				: `Antigravity replay guard: ON (cap ${capK}, prune + far-history summarize)`,
+		);
+	}
 	return lines.join("\n");
 }
 
@@ -128,6 +161,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	let routedPrompt: { session: string; prompt: string; at: number } | undefined;
 	let turnModelKey: string | undefined;
 	const pinnedSessions = new Set<string>();
+	const agyContext = new AntigravityContextManager();
 	// What the router last put in place, to notice changes made outside it (usually /model).
 	let lastApplied: { session: string; model?: string; effort?: string } | undefined;
 
@@ -209,8 +243,13 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		ctx.ui.setStatus(STATUS_KEY, text ?? (lastDecision ? formatDecisionSummary(lastDecision) : "router: ready"));
 	};
 
+	const resetReplayState = (ctx: ExtensionContext) => {
+		agyContext.resetSession(ctx.sessionManager.getSessionId());
+	};
+
 	pi.on("session_start", async (_event, ctx) => {
 		if ((ctx.mode as string) === "subagent") return;
+		resetReplayState(ctx);
 		lastDecision = undefined;
 		taskState = undefined;
 		previousTasks.length = 0;
@@ -218,6 +257,56 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		// Non-blocking background refresh of 5h/7d quotas.
 		void triggerQuotaRefresh();
 		updateStatus(ctx);
+	});
+
+	for (const resetEvent of ["session_switch", "session_clear", "session_compact", "session_branch", "session_tree"] as const) {
+		pi.on(resetEvent, async (_event, ctx) => {
+			if ((ctx.mode as string) === "subagent") return;
+			resetReplayState(ctx);
+		});
+	}
+
+	// Non-destructively adapt context sent to Antigravity CLI when replaying >150KB
+	// (Stage 1: strip thinking + fold old tool outputs; Stage 2: summarize far history + keep recent turns;
+	// Stage 3: hard byte ceiling + prefix lock so subsequent Antigravity turns stay in 1M live `resume` mode).
+	pi.on("context", async (event, ctx) => {
+		if (!config.antigravityReplay.enabled) return;
+		if (!isAntigravityModel(ctx.model)) return;
+
+		const sessionId = ctx.sessionManager.getSessionId();
+		const models = refreshCatalog(ctx);
+		const prepared = await agyContext.prepareContext({
+			sessionId,
+			messages: event.messages as unknown as GenericMessage[],
+			model: ctx.model,
+			cfg: config.antigravityReplay,
+			summarize: createDefaultSummarizer(models, config, ctx),
+		});
+
+		if (!prepared.messages) return;
+
+		const { stats } = prepared;
+		if (!stats.reusedLock && stats.mode !== "none") {
+			log({
+				t: "context_trim",
+				session: sessionId,
+				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+				mode: stats.mode,
+				scope: stats.scope,
+				beforeBytes: stats.beforeBytes,
+				afterBytes: stats.afterBytes,
+				prunedThinking: stats.prunedThinking,
+				prunedToolResults: stats.prunedToolResults,
+				prunedToolCalls: stats.prunedToolCalls,
+				summarizedMessages: stats.summarizedMessages,
+				summarizerModel: stats.summarizerModel,
+			});
+			if (ctx.hasUI) {
+				ctx.ui.notify(formatTrimSummary(stats), "info");
+			}
+		}
+
+		return { messages: prepared.messages as typeof event.messages };
 	});
 
 	const routePrompt = async (prompt: string, hasImages: boolean, ctx: ExtensionContext) => {
@@ -247,6 +336,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			currentModelKey: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 			currentEffort,
 			contextTokens: ctx.getContextUsage()?.tokens ?? 0,
+			requiresImages: hasImages,
 			config,
 		});
 	};
@@ -299,6 +389,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			startedAt: Date.now(),
 			failedTurns: 0,
 			active: true,
+			requiresImages: Boolean(event.images?.length),
 			taskDifficulty: classification.taskDifficulty,
 			initialDifficulty: classification.difficulty,
 			currentDifficulty: classification.difficulty,
@@ -331,9 +422,78 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			turnModelKey ??
 			(assistant.provider && assistant.model ? `${assistant.provider}/${assistant.model}` : undefined);
 
+		const sessionIdForReplay = ctx.sessionManager.getSessionId();
+		const turnModel = ctx.model ?? (assistant.provider ? { provider: assistant.provider, api: assistant.api } : undefined);
+
 		if (key && assistant.stopReason === "error") {
 			const errMsg = assistant.errorMessage ?? "";
 			const status = assistant.errorStatus;
+
+			// Antigravity ACP replay limit error: never globally quarantine Gemini for 24h.
+			// Reset the ACP session lock and tighten the per-session replay budget; fall back if repeated.
+			const replayErr = parseReplayLimitError(errMsg);
+			if (replayErr && isAntigravityModel(turnModel)) {
+				const { tightenedBudget, consecutiveErrors } = agyContext.noteReplayLimitError(
+					sessionIdForReplay,
+					replayErr.limitBytes,
+					config.antigravityReplay.maxReplayBytes,
+				);
+				if (consecutiveErrors >= 2 && config.enabled && !pinnedSessions.has(sessionIdForReplay)) {
+					const healthy = refreshCatalog(ctx, true).filter((m) => !isAntigravityModel(m.model));
+					const fallback = chooseRoute({
+						catalog: healthy,
+						classification: {
+							difficulty: taskState?.currentDifficulty ?? 3,
+							kind: taskState?.kind ?? "qa",
+							outputScale: "m",
+							expectedOutputTokens: OUTPUT_SCALE_TOKENS.m,
+							classifierMs: 0,
+							source: "heuristic",
+						},
+						contextTokens: ctx.getContextUsage()?.tokens ?? 0,
+						requiresImages: taskState?.requiresImages,
+						config: { ...config, switchHysteresis: 0 },
+					});
+					if (fallback) {
+						await pi.setModel(fallback.chosen.model);
+						if (fallback.chosen.model.reasoning) pi.setThinkingLevel(fallback.chosen.effort);
+						noteApplied(ctx, fallback.chosen);
+						log({
+							t: "recover",
+							session: sessionIdForReplay,
+							from: key,
+							to: describeCandidate(fallback.chosen),
+							reason: `repeated antigravity replay limit (${replayErr.actualBytes}B > ${replayErr.limitBytes}B)`,
+						});
+						updateStatus(ctx, `router: recovered -> ${fallback.chosen.model.id}:${fallback.chosen.effort}`);
+						if (ctx.hasUI) {
+							ctx.ui.notify(
+								`Antigravity replay exceeded ${Math.round(replayErr.limitBytes / 1000)}KB twice; switched to ${fallback.chosen.model.id}.`,
+								"warning",
+							);
+						}
+						return;
+					}
+				}
+				log({
+					t: "recover",
+					session: sessionIdForReplay,
+					from: key,
+					reason: `antigravity replay ${replayErr.actualBytes}B > ${replayErr.limitBytes}B; reset ACP lock & tightened budget to ${tightenedBudget}B`,
+				});
+				if (ctx.hasUI) {
+					ctx.ui.notify(
+						`Antigravity replay hit ${(replayErr.actualBytes / 1000).toFixed(0)}KB/${(replayErr.limitBytes / 1000).toFixed(0)}KB limit; tightened budget to ${(tightenedBudget / 1000).toFixed(0)}KB — resend to continue on Gemini.`,
+						"warning",
+					);
+				}
+				return;
+			}
+
+			if (isAntigravityModel(turnModel)) {
+				agyContext.noteTurnCompleted(sessionIdForReplay, turnModel, false);
+			}
+
 			const isPolicyBlock =
 				status === 400 ||
 				status === 403 ||
@@ -386,6 +546,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 						source: "heuristic",
 					},
 					contextTokens: ctx.getContextUsage()?.tokens ?? 0,
+					requiresImages: taskState?.requiresImages,
 					config: { ...config, switchHysteresis: 0 },
 				});
 				if (fallback) {
@@ -413,6 +574,8 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			void triggerQuotaRefresh();
 			return;
 		}
+
+		agyContext.noteTurnCompleted(sessionIdForReplay, turnModel, assistant.stopReason !== "aborted");
 
 		const now = Date.now();
 		const outputTokens = assistant.usage?.output ?? 0;
@@ -473,6 +636,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			currentModelKey,
 			currentEffort: lastDecision?.chosen.effort,
 			contextTokens,
+			requiresImages: taskState.requiresImages,
 			// Bypass anti-flapping hysteresis during an explicit mid-task escalation.
 			config: { ...config, switchHysteresis: 0 },
 		});
@@ -673,7 +837,14 @@ export default function smartRouter(pi: ExtensionAPI): void {
 
 			const scanned = refreshCatalog(ctx);
 			ctx.ui.notify(
-				formatStatusReport(config, pinnedSessions.has(sessionId), scanned, quota, lastDecision),
+				formatStatusReport(
+					config,
+					pinnedSessions.has(sessionId),
+					scanned,
+					quota,
+					lastDecision,
+					agyContext.getLastStats(sessionId),
+				),
 				"info",
 			);
 		},

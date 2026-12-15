@@ -21,6 +21,7 @@ function fakeModel(
 		ctx?: number | null;
 		reasoning?: boolean;
 		efforts?: string[];
+		inputTypes?: ("text" | "image")[];
 	} = {},
 ): Model<Api> {
 	return {
@@ -33,7 +34,7 @@ function fakeModel(
 		baseUrl: "http://127.0.0.1:4000",
 		reasoning: opts.reasoning ?? true,
 		thinking: opts.efforts ? { mode: "effort", efforts: opts.efforts } : undefined,
-		input: ["text"],
+		input: opts.inputTypes ?? ["text"],
 		cost: {
 			input: opts.input ?? 2,
 			output: opts.output ?? 10,
@@ -151,7 +152,7 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(paid?.alternatives.every((candidate) => candidate.intelligence === 36.5)).toBe(true);
 	});
 
-	test("d3+ goes to a qualifying paid model; a free one serves only when none qualifies", () => {
+	test("d4–d5 prefer a qualifying paid model; a free one serves only when none is available", () => {
 		const strong = fakeModel("opencode-go", "new-free", { int: 65, input: 0, output: 0 });
 		const catalog = scanAvailableModels([strong, fakeModel("anthropic", "other", { int: 59 })], DEFAULT_CONFIG, {});
 		const input = { catalog, classification: hardResearchTurn, contextTokens: 0, config: DEFAULT_CONFIG };
@@ -181,7 +182,7 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 			contextTokens: 500,
 			config: DEFAULT_CONFIG,
 		};
-		const classification = { ...easyTurn, continued: true };
+		const classification = { ...easyTurn, continued: true, taskDifficulty: 4 as const };
 		const first = chooseRoute({ ...input, classification });
 		expect(first?.chosen.effort).toBe("high");
 		expect(first?.switchedModel).toBe(false);
@@ -212,14 +213,14 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 	test("reduces effort by at most one step when verifying a complex task", () => {
 		const decision = chooseRoute({
 			catalog: scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {}),
-			classification: { ...moderateTurn, continued: true, phase: "verification", stepDown: true },
+			classification: { ...moderateTurn, difficulty: 4, continued: true, phase: "verification", stepDown: true },
 			currentModelKey: "antigravity-cli/gemini-4-neon",
 			currentEffort: "xhigh", contextTokens: 110_000, config: DEFAULT_CONFIG,
 		});
 		expect(decision?.chosen.effort).toBe("high");
 	});
 	test("uses progressively stronger effort on Neon with a long context", () => {
-		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
+		const catalog = scanAvailableModels(SAMPLE_MODELS.filter((m) => m.id === "gemini-4-neon"), DEFAULT_CONFIG, {});
 		const levels = ([1, 2, 3, 4, 5] as const).map((difficulty) => {
 			const decision = chooseRoute({
 				catalog,
@@ -387,24 +388,66 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(decision!.chosen.effort).toBe("xhigh");
 	});
 
-	test("d3 work leaves a warm free model for a paid one, however long the context", () => {
+	test("d1–d3 choose a qualifying free model over warm paid cache, even on long continuations", () => {
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
-		for (const contextTokens of [3_000, 31_000, 120_000]) {
-			const decision = chooseRoute({
-				catalog,
-				classification: moderateTurn,
-				currentModelKey: "opencode-go/muse-ember-1.1-free",
-				currentEffort: "max",
-				contextTokens,
-				config: DEFAULT_CONFIG,
-			});
-			expect(decision!.chosen.isFree).toBe(false);
-			expect(decision!.switchedModel).toBe(true);
+		for (const difficulty of [1, 2, 3] as const) {
+			for (const contextTokens of [3_000, 120_000, 260_000]) {
+				const decision = chooseRoute({
+					catalog,
+					classification: { ...moderateTurn, difficulty, continued: true, taskDifficulty: difficulty },
+					currentModelKey: "antigravity-cli/gemini-4-neon",
+					currentEffort: "high",
+					contextTokens,
+					config: DEFAULT_CONFIG,
+				});
+				expect(decision!.chosen.modelKey).toBe("opencode-go/muse-ember-1.1-free");
+			}
 		}
 	});
 
-	test("preserves KV cache on long-context easy turn by downgrading thinking instead of switching", () => {
+	test("a free model must meet capability, context capacity, input support and health requirements", () => {
+		const ember = fakeModel("meta", "muse-ember-1.1", { int: 40.8, ctx: 128_000 });
+		const weak = fakeModel("opencode-go", "weak-free", { int: 30 });
+		const paid = fakeModel("openai-codex", "vision", { int: 52, inputTypes: ["text", "image"] });
+		const config = {
+			...DEFAULT_CONFIG, allowedProviders: [...DEFAULT_CONFIG.allowedProviders, "meta"],
+			modelOverrides: { "meta/muse-ember-1.1": { free: true, freeWeight: 1.5 } },
+		};
+		const catalog = scanAvailableModels([weak, ember, paid], config, {});
+		const input = { catalog, config, classification: moderateTurn, contextTokens: 120_000 };
+		expect(chooseRoute(input)?.chosen.modelKey).toBe("meta/muse-ember-1.1");
+		expect(chooseRoute({ ...input, contextTokens: 127_251 })?.chosen.modelKey).toBe("openai-codex/vision");
+		expect(chooseRoute({ ...input, requiresImages: true })?.chosen.modelKey).toBe("openai-codex/vision");
+		catalog[1]!.recentErrorPenalty = 1;
+		expect(chooseRoute(input)?.chosen.modelKey).toBe("openai-codex/vision");
+		expect(chooseRoute({ ...input, contextTokens: 1_000_000 })).toBeUndefined();
+	});
+
+	test("Ember weight breaks a close free-tier race and exhaustion still takes precedence", () => {
+		const other = fakeModel("opencode-go", "other-free", { int: 40.8, tps: 125 });
+		const ember = fakeModel("meta", "muse-ember-1.1", { int: 40.8, tps: 120 });
+		const paid = fakeModel("openai-codex", "backup", { int: 50 });
+		const config = {
+			...DEFAULT_CONFIG, allowedProviders: [...DEFAULT_CONFIG.allowedProviders, "meta"],
+			modelOverrides: { "meta/muse-ember-1.1": { free: true } },
+		};
+		const catalog = scanAvailableModels([other, ember, paid], config, {});
+		const input = { catalog, config, classification: moderateTurn, contextTokens: 50_000 };
+		expect(chooseRoute(input)?.chosen.modelKey).toBe("opencode-go/other-free");
+		const preferred = { ...input, config: {
+			...config, modelOverrides: { "meta/muse-ember-1.1": { free: true, freeWeight: 1.5 } },
+		} };
+		expect(chooseRoute(preferred)?.chosen.modelKey).toBe("meta/muse-ember-1.1");
+		catalog[0]!.quotaExhausted = catalog[2]!.quotaExhausted = true;
+		expect(chooseRoute(preferred)?.chosen.modelKey).toBe("meta/muse-ember-1.1");
+		catalog[1]!.quotaExhausted = true;
+		catalog[2]!.quotaExhausted = false;
+		expect(chooseRoute(preferred)?.chosen.modelKey).toBe("openai-codex/backup");
+	});
+
+	test("when no free model fits, preserves KV cache on an easy turn by downgrading thinking", () => {
 		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
+		for (const item of catalog) if (item.isFree) item.quotaExhausted = true;
 		const decision = chooseRoute({
 			catalog,
 			classification: easyTurn,

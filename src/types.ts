@@ -56,8 +56,8 @@ export const CONTEXT_WEIGHT_BY_DIFFICULTY: Record<Difficulty, number> = {
 	5: 0.1,
 };
 
-/** Free models serve d1-d2 only while a paid model qualifies. */
-export const FREE_MAX_DIFFICULTY: Difficulty = 2;
+/** Prefer qualifying free models through d3. */
+export const FREE_MAX_DIFFICULTY: Difficulty = 3;
 
 /** A provider below this quota pressure will have quota left at reset: route one difficulty level up. */
 export const GREEDY_PRESSURE = 0.9;
@@ -199,6 +199,8 @@ export interface ModelOverride {
 	intelligence?: Partial<Record<EffortLevel, number>>;
 	baseTps?: number;
 	quotaWeight?: number;
+	/** Selection weight for a healthy, qualifying free model (default: 1; higher is preferred). */
+	freeWeight?: number;
 	disabled?: boolean;
 	/** Treat as free, e.g. during a time-limited promo that the model's list price does not show. */
 	free?: boolean;
@@ -218,7 +220,23 @@ export interface MidTaskEscalationConfig {
 	maxEscalationsPerTask: number;
 }
 
+export interface AntigravityReplayConfig {
+	/** Enable automatic pruning + far-history summarization when replaying into Antigravity CLI (150KB ACP limit). */
+	enabled: boolean;
+	/** Target UTF-8 replay byte ceiling (leaves headroom under OMP's 150,000-byte hard cap). */
+	maxReplayBytes: number;
+	/** Number of recent user turns whose tool results are kept verbatim during Stage 1 pruning. */
+	protectedRecentTurns: number;
+	/** Max UTF-8 bytes kept per folded older tool result during Stage 1 pruning. */
+	oldToolResultPreviewBytes: number;
+	/** Target UTF-8 byte budget reserved for lossless recent messages during Stage 2 summarization. */
+	recentBudgetBytes: number;
+	/** Timeout for the lightweight far-history summarizer LLM call (ms). */
+	summarizeTimeoutMs: number;
+}
+
 export interface MidTaskState {
+	requiresImages?: boolean;
 	startedAt?: number;
 	failedTurns?: number;
 	verificationFailed?: boolean;
@@ -280,8 +298,8 @@ export interface RouterConfig {
 	 */
 	switchHysteresis: number;
 	/**
-	 * Context token ceiling above which easy turns (d <= 2) strongly prefer keeping the
-	 * current model and downgrading thinking effort instead of paying a cold re-prefill.
+	 * Context token threshold for stronger cache protection on d1–d2, after free-tier
+	 * preference and eligibility have been applied.
 	 */
 	cacheKeepContextTokens: number;
 	/** Target thinking effort for free/promotional reasoning models (clamped to each model's max supported effort; default: "max"). */
@@ -290,6 +308,8 @@ export interface RouterConfig {
 	allowTrainingModels: boolean;
 	/** Automatic mid-task escalation rules when a task proves harder than initially classified. */
 	midTaskEscalation: MidTaskEscalationConfig;
+	/** Context pruning & far-history summarization settings for Antigravity CLI's 150KB ACP replay cap. */
+	antigravityReplay: AntigravityReplayConfig;
 	/** Per-model manual overrides keyed by `${provider}/${id}`. */
 
 

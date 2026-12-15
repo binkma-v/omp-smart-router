@@ -36,6 +36,14 @@ export const DEFAULT_CONFIG: RouterConfig = {
 		contextGrowthTokens: 14_000,
 		maxEscalationsPerTask: 1,
 	},
+	antigravityReplay: {
+		enabled: true,
+		maxReplayBytes: 135_000,
+		protectedRecentTurns: 3,
+		oldToolResultPreviewBytes: 900,
+		recentBudgetBytes: 95_000,
+		summarizeTimeoutMs: 12_000,
+	},
 	modelOverrides: {},
 };
 
@@ -81,6 +89,10 @@ export function loadConfig(): RouterConfig {
 		midTaskEscalation: {
 			...DEFAULT_CONFIG.midTaskEscalation,
 			...(raw.midTaskEscalation ?? {}),
+		},
+		antigravityReplay: {
+			...DEFAULT_CONFIG.antigravityReplay,
+			...(raw.antigravityReplay ?? {}),
 		},
 		modelOverrides: {
 

@@ -12,7 +12,13 @@ if (!path.basename(home).startsWith("router-home-")) throw new Error(`refusing t
 const gateway = Bun.serve({
 	port: 0,
 	fetch: (req) => new URL(req.url).pathname === "/v1/models"
-		? Response.json({ data: [{ id: "opencode-go/muse-ember-1.1-free" }, { id: "anthropic/claude-opus-5-5" }] })
+		? Response.json({
+			data: [
+				{ id: "opencode-go/muse-ember-1.1-free" },
+				{ id: "anthropic/claude-opus-5-5" },
+				{ id: "antigravity-cli/gemini-4-neon" },
+			],
+		})
 		: Response.json({ reports: [] }),
 });
 fs.mkdirSync(path.join(home, ".omp", "agent"), { recursive: true });
@@ -155,6 +161,123 @@ describe("extension wiring", () => {
 		const records = fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((r) => r.session === "s2");
 		expect(records.filter((r) => r.t === "route").length).toBe(3);
 		expect(records.filter((r) => r.t === "subagent").length).toBe(1);
+	});
+
+	test("antigravity context hook trims/summarizes >150KB replays, locks prefix, and recovers without 24h quarantine", async () => {
+		const { default: smartRouter } = await import("../../src/index.ts");
+		const { measureAntigravityReplayBytes } = await import("../../src/antigravity-context.ts");
+		const muse = model("opencode-go", "muse-ember-1.1-free", 40.8, true);
+		const opus = model("anthropic", "claude-opus-5-5", 59.1);
+		const gemini = {
+			...model("antigravity-cli", "gemini-4-neon", 57.5),
+			api: "antigravity-acp",
+		};
+		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
+		const notifications: string[] = [];
+		let thinking = "high";
+		const ctx = {
+			mode: "interactive", hasUI: true, model: gemini as unknown,
+			ui: { setStatus() {}, notify(msg: string) { notifications.push(msg); } },
+			sessionManager: { getSessionId: () => "s3", getBranch: () => [], getLeafId: () => "leaf" },
+			modelRegistry: { getAvailable: () => [muse, opus, gemini], getApiKey: async () => "key" },
+			getContextUsage: () => ({ tokens: 60_000 }),
+		};
+		smartRouter({
+			on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, fn),
+			registerCommand() {},
+			setModel: async (next: unknown) => { ctx.model = next; return true; },
+			setThinkingLevel: (level: string) => { thinking = level; },
+			getThinkingLevel: () => thinking,
+		} as never);
+		const fire = (name: string, event: unknown = {}) => handlers.get(name)!(event, ctx);
+
+		await fire("session_start");
+
+		// Build a 220KB history from Claude turns (pure dialogue so Stage 2 LLM summary triggers).
+		const bigMessages: Record<string, unknown>[] = [];
+		for (let i = 1; i <= 18; i++) {
+			bigMessages.push({ role: "user", content: `Prompt ${i}: ${"A".repeat(4_000)}`, timestamp: 1000 + i * 10 });
+			bigMessages.push({
+				role: "assistant",
+				provider: "anthropic",
+				content: [{ type: "text", text: `Reply ${i}: ${"B".repeat(8_000)}` }],
+				timestamp: 1005 + i * 10,
+			});
+		}
+		bigMessages.push({ role: "user", content: "Final task on Gemini", timestamp: 5000 });
+		expect(measureAntigravityReplayBytes(bigMessages as never)).toBeGreaterThan(200_000);
+
+		// 1. On Claude, context hook is a no-op (100% lossless).
+		ctx.model = opus;
+		expect(await fire("context", { type: "context", messages: bigMessages })).toBeUndefined();
+
+		// 2. Switching to Gemini triggers Stage 2 summarization via non-Antigravity fast model and fits <135KB.
+		ctx.model = gemini;
+		judgeReply = "Condensed summary: requirements 1..12 and key file paths preserved.";
+		const trimmed = (await fire("context", { type: "context", messages: bigMessages })) as { messages: unknown[] } | undefined;
+		expect(trimmed?.messages).toBeDefined();
+		expect(measureAntigravityReplayBytes(trimmed!.messages as never)).toBeLessThanOrEqual(135_000);
+		expect(notifications.some((n) => n.includes("Antigravity replay summarized"))).toBe(true);
+
+		// 3. After successful Gemini turn, subsequent Gemini turns reuse locked prefix without re-summarizing.
+		await fire("turn_start");
+		await fire("turn_end", {
+			message: { role: "assistant", provider: "antigravity-cli", api: "antigravity-acp", stopReason: "stop", content: [], usage: { output: 50 } },
+			toolResults: [],
+		});
+		const nextMessages = [
+			...bigMessages,
+			{ role: "assistant", provider: "antigravity-cli", api: "antigravity-acp", content: [{ type: "text", text: "G".repeat(160_000) }], timestamp: 5001 },
+			{ role: "user", content: "follow-up on gemini", timestamp: 5002 },
+		];
+		const resumed = (await fire("context", { type: "context", messages: nextMessages })) as { messages: unknown[] } | undefined;
+		expect(resumed?.messages).toBeDefined();
+		expect(resumed!.messages.slice(0, trimmed!.messages.length)).toEqual(trimmed!.messages);
+
+		// 4. First unexpected replay-limit error does NOT globally quarantine Gemini; it tightens budget for retry.
+		await fire("turn_start");
+		await fire("turn_end", {
+			message: {
+				role: "assistant",
+				provider: "antigravity-cli",
+				api: "antigravity-acp",
+				stopReason: "error",
+				errorMessage: "Antigravity CLI conversation replay is 196749 bytes, above the 150000-byte limit. Compact the conversation or start a new session; the prompt was not sent.",
+				content: [],
+			},
+			toolResults: [],
+		});
+		expect(ctx.model).toBe(gemini);
+		const telemetry = JSON.parse(fs.readFileSync(path.join(home, ".omp", "agent", "smart-router-telemetry.json"), "utf8"));
+		expect(telemetry["antigravity-cli/gemini-4-neon"]?.blockedUntil).toBeUndefined();
+
+		// Retry after 1st error re-trims cleanly under the tightened budget (<120KB).
+		const retried = (await fire("context", { type: "context", messages: nextMessages })) as { messages: unknown[] } | undefined;
+		expect(retried?.messages).toBeDefined();
+		expect(measureAntigravityReplayBytes(retried!.messages as never)).toBeLessThanOrEqual(120_000);
+
+		// 5. A second replay-limit error falls back to the qualifying free non-Antigravity model.
+		await fire("turn_start");
+		await fire("turn_end", {
+			message: {
+				role: "assistant",
+				provider: "antigravity-cli",
+				api: "antigravity-acp",
+				stopReason: "error",
+				errorMessage: "Antigravity CLI conversation replay is 160000 bytes, above the 150000-byte limit.",
+				content: [],
+			},
+			toolResults: [],
+		});
+		expect(ctx.model).toBe(muse);
+
+		// 6. Compaction resets replay state cleanly.
+		await fire("session_compact");
+
+		const file = path.join(home, ".omp", "agent", "smart-router-decisions.jsonl");
+		const records = fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((r) => r.session === "s3");
+		expect(records.some((r) => r.t === "context_trim" && r.mode === "summarized")).toBe(true);
+		expect(records.filter((r) => r.t === "recover").length).toBe(2);
 		gateway.stop(true);
 	});
 });

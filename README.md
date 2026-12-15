@@ -17,20 +17,20 @@ An extension for [omp](https://github.com/can1357/oh-my-pi) that picks **the mod
 | :--- | :--- |
 | 🎯 **Difficulty first** | A judge model rates each prompt d1–d5. A model must clear OMP's intelligence bar before cost counts. |
 | 📊 **Plan-aware** | Subscription tokens cost quota × live 5h/7d pressure. Spare quota routes work one level up. |
-| ♻️ **KV-cache aware** | On long contexts, easy turns stay on the current model instead of paying a cold re-prefill. |
+| ♻️ **KV-cache aware** | Cache savings break ties within the eligible pool; a long context alone does not rule out a free route. |
 | 🧩 **Easy asides stay put** | A quick question inside hard work keeps the current model. Easy subagents go cheap. |
 | 🚀 **Mid-task escalation** | Tool errors, long-running easy tasks or context growth trigger one reassessment. |
 | 🛡️ **Failover** | Blocked or rate-limited models are quarantined, and the turn goes elsewhere. |
-| 🆓 **Free and promo models** | Rescanned every 10 min and used for d1–d2. Models that train on your data are off by default. |
+| 🆓 **Free and promo models** | Rescanned every 10 min and preferred for d1–d3 when healthy, capable, and large enough for the request. Models that train on your data are off by default. |
 | 📝 **Decision log** | Every route, override and outcome is logged locally. `/router log` summarizes them. |
 
 ## 🗺️ Routing at a glance
 
 | | Difficulty | Min. intelligence | Effort floor | Typical choice\* |
 | :---: | :--- | :---: | :---: | :--- |
-| 🟢 | **d1** trivial | 15 | low | fastest free model |
+| 🟢 | **d1** trivial | 15 | low | free model |
 | 🟢 | **d2** routine | 25 | low | free model |
-| 🟡 | **d3** several dependent steps | 38 | medium | plan model (e.g. Sonnet · high) |
+| 🟡 | **d3** several dependent steps | 38 | medium | capable free model, otherwise a qualifying paid model |
 | 🟠 | **d4** difficult tradeoffs | 50 | high | frontier (e.g. Gemini Neon · high) |
 | 🟣 | **d5** original reasoning | 58 | xhigh | strongest frontier model |
 
@@ -83,7 +83,7 @@ Optional. Put only the keys you want to change in `~/.omp/agent/smart-router.jso
   "allowedProviders": ["anthropic", "openai-codex", "antigravity-cli", "opencode-go", "meta"],
   "lowUsageHours": { "timeZone": "America/Los_Angeles", "startHour": 0, "endHour": 7, "weight": 0.2 },
   "modelOverrides": {
-    "meta/muse-ember-1.1": { "free": true },
+    "meta/muse-ember-1.1": { "free": true, "freeWeight": 1.5 },
     "antigravity-cli/gemini-4-argon": { "disabled": true }
   }
 }
@@ -98,14 +98,14 @@ Optional. Put only the keys you want to change in `~/.omp/agent/smart-router.jso
 | `subscriptionProviders` | same | Billed by plan quota, not list price |
 | `classifierModels` | `[]` = automatic | Judge models to try first |
 | `allowTrainingModels` | `false` | Allow `*-contributor` models that train on requests |
-| `cacheKeepContextTokens` | `16000` | Above this, easy turns keep the current model |
+| `cacheKeepContextTokens` | `16000` | Stronger d1–d2 cache protection among eligible candidates |
 | `switchHysteresis` | `0.14` | Minimum gain before switching |
 | `freeModelEffort` | `"max"` | Effort on free models |
 | `lowUsageHours` | unset | Night hours counted at reduced demand |
 | `midTaskEscalation` | 3 easy turns · 2 tool errors · 14k growth · 1 per prompt | Escalation triggers |
 | `weights` | latency 1.0 · prefill 1.4 · output 0.9 · quota 0.75 | Cost-term weights |
 | `decisionLog` | `true` | Keep the local decision log |
-| `modelOverrides` | `{}` | Per model: `intelligence`, `baseTps`, `quotaWeight`, `disabled`, `free` |
+| `modelOverrides` | `{}` | Per model: `intelligence`, `baseTps`, `quotaWeight`, `disabled`, `free`, `freeWeight` (default 1; higher favors a qualifying free model) |
 
 </details>
 
@@ -137,7 +137,7 @@ Optional. Put only the keys you want to change in `~/.omp/agent/smart-router.jso
   - other providers use list prices;
   - free models have no token cost.
 - **Spare quota:** a provider below 0.9 pressure takes d2–d4 work one level up.
-- **Easy aside** within four turns of a d4+ task: the model and effort stay. Default/`task` subagents go cheap.
+- **Easy aside** after a d4+ task: an independent d1–d2 question keeps the current model and effort without replacing the task. A new implementation does replace it. Default/`task` subagents on d1–d3 use the cheaper route.
 - **Hysteresis** stops the router flapping between similar models.
 
 </details>

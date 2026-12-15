@@ -16,7 +16,7 @@ test("extension wiring: logging, overrides, one classification per prompt, subag
 		if (run.exitCode !== 0) console.error(output);
 		expect(run.exitCode).toBe(0);
 		expect(output).toContain(" 0 fail");
-		expect(output).toContain("2 pass");
+		expect(output).toContain("3 pass");
 	} finally {
 		fs.rmSync(home, { recursive: true, force: true });
 	}

@@ -9,7 +9,7 @@ const MAX_BYTES = 5 * 1024 * 1024;
 const EXCERPT_CHARS = 120;
 
 export interface DecisionRecord {
-	t: "route" | "override" | "escalate" | "recover" | "outcome" | "subagent";
+	t: "route" | "override" | "escalate" | "recover" | "outcome" | "subagent" | "context_trim";
 	session: string;
 	at?: string;
 	[key: string]: unknown;

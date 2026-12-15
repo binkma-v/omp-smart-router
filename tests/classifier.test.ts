@@ -143,6 +143,25 @@ test("an easy aside during a hard task holds the model, and 继续 returns to th
 	expect(unrelated.holdCurrent).toBe(false);
 });
 
+test("a new low-difficulty implementation becomes the continuation target after a d5 task", async () => {
+	const ctx = context("Implement replay recovery", "Implemented");
+	answer = '{"d":5,"k":"code","phase":"execution"}';
+	const hard = await classifyPrompt("Implement replay recovery", false, catalog, DEFAULT_CONFIG, ctx);
+	const previous = [{ sessionId: "current", leafId: "1", classification: hard }];
+
+	answer = '{"d":2,"k":"code","phase":"execution","follow":false}';
+	const newTask = await classifyPrompt("Increase the weight for Ember", false, catalog, DEFAULT_CONFIG, ctx, previous);
+	expect(newTask).toMatchObject({ difficulty: 2, taskDifficulty: 2, holdCurrent: false });
+
+	const later = context("Implement replay recovery", "Implemented", "Increase Ember weight", "Checking the router");
+	previous.push({ sessionId: "current", leafId: "3", classification: newTask });
+	answer = '{"d":3,"k":"code","phase":"analysis","follow":true}';
+	expect(await classifyPrompt("Prefer free models when they actually fit", false, catalog, DEFAULT_CONFIG, later, previous))
+		.toMatchObject({ difficulty: 3, taskDifficulty: 3, continued: true });
+	expect(await classifyPrompt("继续", false, catalog, DEFAULT_CONFIG, later, previous))
+		.toMatchObject({ difficulty: 2, taskDifficulty: 2, continued: true, source: "history" });
+});
+
 test("a failed judge call never rates real work below d3, and reports the failure", async () => {
 	answer = "not json";
 	const rating = await classifyPrompt("把这个函数改成异步的", false, catalog, DEFAULT_CONFIG, context());

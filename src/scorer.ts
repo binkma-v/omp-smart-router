@@ -25,6 +25,7 @@ export interface RouteInput {
 	currentModelKey?: string;
 	currentEffort?: EffortLevel;
 	contextTokens: number;
+	requiresImages?: boolean;
 	config: RouterConfig;
 }
 
@@ -144,7 +145,11 @@ function evaluateCandidate(
 	const freeExploreBonus =
 		item.isFree && item.telemetrySamples === 0 && contextTokens < 4_000 ? 0.06 : 0;
 
-	const totalScore =
+	const freeWeight = config.modelOverrides[item.key]?.freeWeight ?? 1;
+	const priority = item.isFree && classification.difficulty <= FREE_MAX_DIFFICULTY &&
+		intelligence >= requiredIntelligence && !item.quotaExhausted && item.recentErrorPenalty === 0 &&
+		Number.isFinite(freeWeight) && freeWeight > 0 ? freeWeight : 1;
+	const totalScore = (
 		latencyTerm +
 		prefillTerm +
 		outputTerm +
@@ -152,7 +157,8 @@ function evaluateCandidate(
 		item.recentErrorPenalty +
 		exhaustedPenalty +
 		failurePenalty -
-		freeExploreBonus;
+		freeExploreBonus
+	) / priority;
 
 	return {
 		modelKey: item.key,
@@ -208,10 +214,10 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 	if (catalog.length === 0) return undefined;
 
 	const minIntelligence = DIFFICULTY_MIN_INTELLIGENCE[classification.difficulty];
-	const requiredWindow = Math.max(8192, Math.ceil(contextTokens * 1.15));
-
-	const contextFitting = catalog.filter((item) => (item.model.contextWindow ?? 0) >= requiredWindow);
-	const pool = contextFitting.length > 0 ? contextFitting : catalog;
+	const requiredWindow = Math.max(8192, contextTokens + classification.expectedOutputTokens);
+	const pool = catalog.filter(({ model }) =>
+		model.contextWindow >= requiredWindow && (!input.requiresImages || model.input?.includes("image")),
+	);
 
 	const allCandidates: CandidateEvaluation[] = [];
 	for (const item of pool) {
@@ -250,7 +256,7 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 		.map((item) => item.key));
 	const healthy = allCandidates.filter((c) => healthyKeys.has(c.modelKey));
 	const available = healthy.length ? healthy : allCandidates;
-	// Capability first: clear the difficulty bar, and leave d3+ to paid models while one qualifies.
+	// Clear the difficulty bar first. On d4–d5, prefer a qualifying paid model.
 	const qualifies = (c: CandidateEvaluation) => c.intelligence >= c.requiredIntelligence;
 	const freeAllowed = classification.difficulty <= FREE_MAX_DIFFICULTY;
 	let eligible = available.filter((c) => qualifies(c) && (freeAllowed || !c.isFree));
@@ -260,17 +266,17 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 		eligible = available.filter((c) => c.intelligence >= maxQ - 2);
 	}
 
-	// For short, easy turns prefer the highest-rated healthy free models. Keep the
-	// regular cache and continuity policy for long contexts or an unfinished task.
-	const preferFree = healthy.length > 0 && classification.difficulty <= 2 && contextTokens < config.cacheKeepContextTokens &&
-		(!classification.continued || classification.stepDown);
-	if (preferFree) {
-		const free = eligible.filter((c) => c.isFree && c.intelligence >= minIntelligence);
-		if (free.length) eligible = free;
-	}
+	// A free candidate that fits wins over paid cache savings, except when carrying
+	// on a hard task that has not stepped down. Hold-aside is handled separately.
+	const continuingHardTask = classification.continued && !classification.stepDown &&
+		(classification.taskDifficulty ?? classification.difficulty) > FREE_MAX_DIFFICULTY;
+	const preferredFree = freeAllowed && healthy.length > 0 && !continuingHardTask
+		? eligible.filter((c) => c.isFree && qualifies(c))
+		: [];
+	if (preferredFree.length) eligible = preferredFree;
 	const rated = eligible.filter((c) => c.intelligenceSource !== "estimate");
 	if (rated.length) eligible = rated;
-	if (preferFree && eligible.every((c) => c.isFree)) {
+	if (preferredFree.length) {
 		const best = Math.max(...eligible.map((c) => c.intelligence));
 		eligible = eligible.filter((c) => c.intelligence >= best - 2);
 	}

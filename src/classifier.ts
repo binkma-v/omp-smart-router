@@ -4,7 +4,6 @@ import {
 	type Classification,
 	type Difficulty,
 	type DiscoveredModel,
-	FREE_MAX_DIFFICULTY,
 	JUDGE_MIN_INTELLIGENCE,
 	OUTPUT_SCALE_TOKENS,
 	type OutputScale,
@@ -329,11 +328,10 @@ export async function classifyPrompt(
 	const retained = routine ? current - (stepDown ? 1 : 0) : baseline;
 	const difficulty = Math.max(requested, retained) as Difficulty;
 	const inherited = related && difficulty > requested ? related : undefined;
-	// An easy request while a hard task is still in the recent turns: keep the strong model warm
-	// rather than stepping down; delegated subagents can take the cheap model instead.
-	const hardTaskInProgress = history.some((task) =>
-		!task.classification.holdCurrent && (task.classification.taskDifficulty ?? task.classification.difficulty) >= 4);
-	const holdCurrent = difficulty <= FREE_MAX_DIFFICULTY && hardTaskInProgress;
+	// Only an independent quick question is an aside. A new execution task must
+	// become the continuation target even if an older task was harder.
+	const holdCurrent = !related && rating.kind === "qa" && difficulty <= 2 &&
+		(prior?.taskDifficulty ?? prior?.difficulty ?? 1) >= 4;
 	const outputScale = inherited && !routine ? inherited.outputScale : rating.outputScale;
 	return {
 		...rating, phase, difficulty, uncertain, stepDown, holdCurrent,
