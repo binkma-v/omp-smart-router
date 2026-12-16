@@ -198,10 +198,11 @@ describe("extension wiring", () => {
 		let session = "scenes";
 		const entries: { type: string; customType?: string; data?: unknown; role?: string; model?: string }[] = [];
 		const notices: string[] = [];
+		const statuses: string[] = [];
 		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
 		const ctx = {
 			agent: { kind: "main" }, hasUI: true, model: opus,
-			ui: { setStatus() {}, notify(text: string) { notices.push(text); } },
+			ui: { setStatus(_key: string, text?: string) { if (text) statuses.push(text); }, notify(text: string) { notices.push(text); } },
 			sessionManager: { getSessionId: () => session, getBranch: () => entries, getLeafId: () => "leaf" },
 			modelRegistry: { getAvailable: () => [muse, opus], getApiKey: async () => "key" },
 			getContextUsage: () => ({ tokens: 2_000 }),
@@ -273,6 +274,27 @@ describe("extension wiring", () => {
 		expect(await status()).toContain("manual/writing · model: off");
 		await command("on", ctx);
 		expect(await status()).toContain("manual/writing · model: auto");
+
+		// Mid-task escalation preserves difficulty and scene in the status bar instead of overwriting them.
+		judgeReply = JSON.stringify({ dom: "code", d: 1, k: "code", phase: "execution", out: "s" });
+		await fire("before_agent_start", { reason: "prompt", prompt: "quick edit" });
+		expect(statuses.at(-1)).toContain("d1 · manual/writing/execution");
+		for (let i = 0; i < 3; i++) {
+			await fire("turn_start");
+			await fire("turn_end", {
+				message: { role: "assistant", provider: "opencode-go", model: "muse-ember-1.1-free", stopReason: "toolUse", content: [], usage: { output: 10 } },
+				toolResults: [{ toolCallId: `t${i}`, isError: false }],
+			});
+		}
+		expect(statuses.at(-1)).toMatch(/router: d3 · manual\/writing\/execution ↪ · muse-ember-1\.1-free:max \(free\)/);
+		for (let i = 0; i < 2; i++) {
+			await fire("turn_start");
+			await fire("turn_end", {
+				message: { role: "assistant", provider: "opencode-go", model: "muse-ember-1.1-free", stopReason: "toolUse", content: [], usage: { output: 10 } },
+				toolResults: [{ toolCallId: `e${i}`, isError: true }],
+			});
+		}
+		expect(statuses.at(-1)).toMatch(/router: d4 · manual\/writing\/analysis ↪ · escalated \(tool_errors\) · claude-opus-5-5:/);
 	});
 
 	test("antigravity context hook trims/summarizes >150KB replays, locks prefix, and recovers without 24h quarantine", async () => {

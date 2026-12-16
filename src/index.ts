@@ -108,13 +108,16 @@ function quotaResetDelay(message: string): number {
 	return seconds > 0 ? seconds * 1000 : 20 * 60_000;
 }
 
-function formatDecisionSummary(decision: RouteDecision): string {
+function formatDecisionSummary(decision: RouteDecision, scene?: SceneState, note?: string): string {
 	const { chosen, classification, contextTokens, switchedModel, keptCache } = decision;
 	const cacheTag = !switchedModel && keptCache && contextTokens >= 16_000 ? "keep-cache · " : "";
 	const tierTag = chosen.isFree ? "free" : chosen.tier;
+	const mode = scene ? (scene.manual ? "manual/" : "auto/") : "";
+	const domain = classification.domain ?? domainForKind(classification.kind);
 	const phase = classification.phase ? "/" + classification.phase : "";
-	const task = (classification.domain ?? classification.kind) + phase + (classification.continued ? " ↪" : "");
-	return `router: d${classification.difficulty} · ${task} · ${cacheTag}${chosen.model.id}:${chosen.effort} (${tierTag})`;
+	const task = mode + domain + phase + (classification.continued ? " ↪" : "");
+	const noteTag = note ? `${note} · ` : "";
+	return `router: d${classification.difficulty} · ${task} · ${noteTag}${cacheTag}${chosen.model.id}:${chosen.effort} (${tierTag})`;
 }
 
 function formatModelsTable(catalog: readonly DiscoveredModel[]): string {
@@ -182,7 +185,7 @@ function formatStatusReport(
 			"",
 			`Last turn: d${classification.difficulty} (${classification.kind}, out=${classification.outputScale}, ${classification.source} ${classification.classifierMs}ms)`,
 			`Chosen: ${chosen.modelKey}:${chosen.effort} | switched=${switchedModel} | keptCache=${keptCache} | ctx=${contextTokens} tok | re-prefill=${chosen.estimatedPrefillTokens} tok`,
-			"Task: " + formatDecisionSummary(lastDecision) + (classification.uncertain ? " | uncertain" : ""),
+			"Task: " + formatDecisionSummary(lastDecision, scene) + (classification.uncertain ? " | uncertain" : ""),
 			`INT: ${chosen.intelligence} (${chosen.intelligenceSource})`,
 			`Easier turns: ${classification.easierTurns ?? 0}/2 | step down: ${Boolean(classification.stepDown)} | failure penalty: ${chosen.failurePenalty.toFixed(2)}`,
 			`Reason: ${lastDecision.reason}`,
@@ -379,7 +382,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			ctx.ui.setStatus(STATUS_KEY, "router: pinned");
 			return;
 		}
-		ctx.ui.setStatus(STATUS_KEY, text ?? (lastDecision ? formatDecisionSummary(lastDecision) : `router: ${sceneLabel(scene)} · model auto`));
+		ctx.ui.setStatus(STATUS_KEY, text ?? (lastDecision ? formatDecisionSummary(lastDecision, scene) : `router: ${sceneLabel(scene)} · model auto`));
 	};
 
 	const saveScene = (ctx: ExtensionContext) => {
@@ -452,7 +455,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		}));
 		log({ t: "recover", session, from, to: fallback && describeCandidate(fallback.chosen), reason, applied: !!fallback });
 		if (fallback) noteApplied(ctx, fallback.chosen);
-		updateStatus(ctx, fallback ? `router: recovered -> ${fallback.chosen.model.id}:${fallback.chosen.effort}` : "router: no usable fallback");
+		updateStatus(ctx, fallback ? formatDecisionSummary(fallback, scene, "recovered") : "router: no usable fallback");
 		if (ctx.hasUI) {
 			ctx.ui.notify(fallback
 				? `Smart router switched to ${fallback.chosen.modelKey}. Failed requests aren't resent by the router.`
@@ -645,7 +648,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			startContextTokens: contextTokens,
 		};
 
-		updateStatus(ctx, formatDecisionSummary(decision));
+		updateStatus(ctx, formatDecisionSummary(decision, scene));
 	});
 
 	pi.on("turn_start", async (_event, ctx) => {
@@ -806,6 +809,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				phase: hadToolError ? "analysis" : lastDecision?.classification.phase,
 				difficulty: signal.nextDifficulty,
 				kind: taskState.kind,
+				domain: scene.manual ?? scene.auto ?? lastDecision?.classification.domain,
 				outputScale: signal.nextDifficulty >= 4 ? "l" : "m",
 				expectedOutputTokens:
 					signal.nextDifficulty >= 4 ? OUTPUT_SCALE_TOKENS.l : OUTPUT_SCALE_TOKENS.m,
@@ -848,8 +852,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			reason: `mid-task escalation (${signal.detail}) -> ${escalatedDecision.chosen.model.id}:${escalatedDecision.chosen.effort}`,
 		};
 
-		const tag = `router: escalated (${signal.trigger}) · ${escalatedDecision.chosen.model.id}:${escalatedDecision.chosen.effort}`;
-		updateStatus(ctx, tag);
+		updateStatus(ctx, formatDecisionSummary(lastDecision, scene, `escalated (${signal.trigger})`));
 		if (ctx.hasUI) {
 			ctx.ui.notify(`Smart router escalated mid-task: ${lastDecision.reason}`, "info");
 		}
@@ -1080,7 +1083,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 					ctx.ui.notify("Usage: /router dryrun <prompt>", "warning");
 					return;
 				}
-				const { input } = await routePrompt(sample, false, ctx);
+				const { input, nextScene } = await routePrompt(sample, false, ctx);
 				const decision = chooseRoute(input);
 				if (!decision) {
 					ctx.ui.notify("No eligible models found.", "warning");
@@ -1089,7 +1092,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				const { classification } = decision;
 				ctx.ui.notify(
 					[
-						formatDecisionSummary(decision),
+						formatDecisionSummary(decision, nextScene),
 						`INT: ${decision.chosen.intelligence} (${decision.chosen.intelligenceSource})`,
 						`Estimated success (prior): ${Math.round(decision.chosen.successPrior * 100)}% | failure penalty: ${decision.chosen.failurePenalty.toFixed(2)}`,
 						`Dry run (${classification.source}, ${classification.classifierMs}ms):`,
