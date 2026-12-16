@@ -13,7 +13,7 @@ export const AA_SNAPSHOT_PATH = path.join(AGENT_DIR, "smart-router-aa.json");
 
 export const DEFAULT_CONFIG: RouterConfig = {
 	enabled: true,
-	allowedProviders: ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"],
+	allowedProviders: [],
 	subscriptionProviders: ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"],
 	opencodeGoPlan: "go",
 	decisionLog: true,

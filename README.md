@@ -16,6 +16,12 @@ An extension for [omp](https://github.com/can1357/oh-my-pi) that automatically c
 
 ---
 
+## Terminal demo
+
+<img src="assets/demo.gif" alt="OMP terminal recording: three typed /router dryrun commands preview writing, d4 coding, and d5 mathematical research" width="880">
+
+A 28-second recording of real `/router dryrun` output. It previews the route and effort without changing the active model or executing the task.
+
 ## ✨ Features
 
 | | Feature | What it does |
@@ -52,7 +58,7 @@ An extension for [omp](https://github.com/can1357/oh-my-pi) that automatically c
 # Normal route
 router: d4 · auto/code/execution ↪ · keep-cache · claude-opus-5-5:high (frontier)
         │    │    │    │         │   │             └─ chosen model:effort (tier)
-        │    │    │    │         │   └─ active KV cache preserved (ctx ≥ 16k)
+        │    │    │    │         │   └─ stayed on the current model to protect the cache
         │    │    │    │         └─ continuing previous task
         │    │    │    └─ task phase (analysis / design / execution / verification / wrapup)
         │    │    └─ active scene domain
@@ -103,12 +109,14 @@ The router blends each model's **relative domain strength** against its own AA g
 
 ## 🚀 Quick start
 
+Install [omp](https://github.com/can1357/oh-my-pi) and sign in to at least one provider. Tested with **OMP 19.7.0**; earlier versions are not verified.
+
 ```bash
 omp plugin marketplace add binkma-v/omp-smart-router
 omp plugin install omp-smart-router@binkma-v
 ```
 
-Restart `omp` and run `/router`—it automatically discovers whichever providers you are signed into.
+Restart `omp` and run `/router`. By default, all available providers are eligible, including metered APIs. Set `allowedProviders` before your first prompt if you want routing restricted to specific accounts.
 
 <details>
 <summary>Other installation & upgrade methods</summary>
@@ -135,7 +143,7 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 | `/router` | Status report: scene, router state, free models, live quotas, last decision |
 | `/router scene [auto\|<domain>]` | Inspect or set the session scene (`general`, `code`, `agentic`, `writing`, `research`, `science`, `math`) |
 | `/router models` | Candidate table with effective intelligence, source, tok/s, quota pressure, and context window |
-| `/router dryrun <prompt>` | Preview classification, scene, and chosen model without sending the prompt |
+| `/router dryrun <prompt>` | Preview classification, scene, model, and effort without running the task |
 | `/router aa` | Force-refresh Artificial Analysis scores (from `snapshotUrl` or `apiKey`) and report match counts |
 | `/router quota` | Refresh 5h / 7d / monthly usage windows |
 | `/router scan` | Refresh models and quotas; switch away from an unavailable active model when idle and unpinned |
@@ -170,8 +178,8 @@ Zero config required. Put only the keys you want to override in `~/.omp/agent/sm
 | Key | Default | Meaning |
 | :--- | :--- | :--- |
 | `enabled` | `true` | Global router on/off switch |
-| `allowedProviders` | `anthropic`, `openai-codex`, `antigravity-cli`, `opencode-go` | Providers eligible for routing |
-| `subscriptionProviders` | same | Billed by plan quota pressure instead of list token prices |
+| `allowedProviders` | `[]` (all available) | Non-empty list restricts providers eligible for routing |
+| `subscriptionProviders` | `anthropic`, `openai-codex`, `antigravity-cli`, `opencode-go` | Estimate cost using plan quota pressure instead of list prices; remove a provider here if you use its metered credentials |
 | `opencodeGoPlan` | `"go"` | OpenCode Go tier (`"go"`, `"go-plus"`, `"go-teams"`) for monthly allowance burn |
 | `classifierModels` | `[]` (auto) | Ordered judge model overrides |
 | `allowTrainingModels` | `false` | Allow `*-contributor` models that opt in to training |
@@ -198,7 +206,8 @@ When running `omp` on multiple machines, only one gateway host needs an `aa.apiK
 
 ```bash
 # On the gateway host (bound to your Tailscale/LAN IP, never public)
-BUN_BE_BUN=1 omp ~/.omp/agent/extensions/smart-router/src/aa-mirror.ts --bind=100.99.163.49:4001
+# Replace 192.0.2.10 (documentation-only) in both examples with your private IP.
+BUN_BE_BUN=1 omp ~/.omp/agent/extensions/smart-router/src/aa-mirror.ts --bind=192.0.2.10:4001
 ```
 
 Endpoints:
@@ -210,7 +219,7 @@ On worker machines, omit `apiKey` and point `smart-router.json` (or `$AA_SNAPSHO
 ```json
 {
   "aa": {
-    "snapshotUrl": "http://100.99.163.49:4001/smart-router-aa.json"
+    "snapshotUrl": "http://192.0.2.10:4001/smart-router-aa.json"
   }
 }
 ```
@@ -263,6 +272,14 @@ flowchart LR
 </details>
 
 ---
+
+## FAQ
+
+**What leaves my machine when the router classifies a request?** The selected judge provider receives a bounded prompt excerpt and structured metadata from up to four recent turns, not the raw transcript or tool outputs. This also applies to `/router dryrun`. Main model requests and optional Antigravity replay handling are separate.
+
+**Can the router use paid APIs?** Yes. `subscriptionProviders` changes the router's cost estimate, not your provider's billing. Metered APIs can bill judge calls as well as main model requests. Use `allowedProviders` to exclude accounts you don't want the router to select.
+
+**Does `keep-cache` mean I was charged at the cached rate?** No. It means the router stayed on the incumbent to avoid an unnecessary switch. Actual cache hits and billing are decided by the provider.
 
 ## 🔒 Local data
 

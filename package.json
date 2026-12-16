@@ -1,11 +1,11 @@
 {
   "name": "omp-smart-router",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "license": "MIT",
   "repository": "https://github.com/binkma-v/omp-smart-router",
-  "description": "Cost- and KV-cache-aware automatic (model, thinking_effort) router for omp (oh-my-pi) with dynamic free-tier scanning and live 5h/7d quota pacing.",
+  "description": "Scene- and difficulty-aware model and effort routing for omp, with Artificial Analysis scores, quota pacing, and KV-cache protection.",
   "omp": {
     "extensions": ["./src/index.ts"]
   },

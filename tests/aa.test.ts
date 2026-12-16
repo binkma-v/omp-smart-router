@@ -181,8 +181,8 @@ describe("AA snapshot fetch and matching", () => {
 				}),
 			};
 		};
-		const snap = await fetchAaSnapshotFromUrl("http://100.99.163.49:4001/smart-router-aa.json", fakeFetch as never, 5678);
-		expect(seen).toEqual([{ url: "http://100.99.163.49:4001/smart-router-aa.json", headers: undefined }]);
+		const snap = await fetchAaSnapshotFromUrl("http://100.64.0.10:4001/smart-router-aa.json", fakeFetch as never, 5678);
+		expect(seen).toEqual([{ url: "http://100.64.0.10:4001/smart-router-aa.json", headers: undefined }]);
 		expect(snap.fetchedAt).toBe(5678);
 		expect(snap.webMatches).toBe(1);
 		expect(Object.keys(snap.models)).toEqual(["claude-opus-5-5"]);
@@ -199,7 +199,7 @@ describe("AA snapshot fetch and matching", () => {
 	});
 
 	test("aa-mirror handler serves snapshot + health, enforces GET/HEAD, and round-trips into fetchAaSnapshotFromUrl", async () => {
-		expect(parseBind("100.99.163.49:4001")).toEqual({ hostname: "100.99.163.49", port: 4001 });
+		expect(parseBind("100.64.0.10:4001")).toEqual({ hostname: "100.64.0.10", port: 4001 });
 		expect(parseBind("[::1]:4001")).toEqual({ hostname: "::1", port: 4001 });
 		expect(() => parseBind("bad")).toThrow();
 

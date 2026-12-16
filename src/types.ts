@@ -342,7 +342,7 @@ export interface EscalationSignal {
 export interface RouterConfig {
 	lowUsageHours?: LowUsageHours;
 	enabled: boolean;
-	/** Providers eligible for routing (default: your 4 annual-plan providers). */
+	/** Restrict routing to these providers; empty (default) allows every signed-in provider. */
 	allowedProviders: string[];
 	/**
 	 * Providers billed by a plan quota rather than per token. Their list prices are ignored;

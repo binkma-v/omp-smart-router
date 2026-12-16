@@ -420,7 +420,7 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		const weak = fakeModel("opencode-go", "weak-free", { int: 30 });
 		const paid = fakeModel("openai-codex", "vision", { int: 52, inputTypes: ["text", "image"] });
 		const config = {
-			...DEFAULT_CONFIG, allowedProviders: [...DEFAULT_CONFIG.allowedProviders, "meta"],
+			...DEFAULT_CONFIG,
 			modelOverrides: { "meta/muse-ember-1.1": { free: true, freeWeight: 1.5 } },
 		};
 		const catalog = scanAvailableModels([weak, ember, paid], config, {});
@@ -438,7 +438,7 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		const ember = fakeModel("meta", "muse-ember-1.1", { int: 40.8, tps: 120 });
 		const paid = fakeModel("openai-codex", "backup", { int: 50 });
 		const config = {
-			...DEFAULT_CONFIG, allowedProviders: [...DEFAULT_CONFIG.allowedProviders, "meta"],
+			...DEFAULT_CONFIG,
 			modelOverrides: { "meta/muse-ember-1.1": { free: true } },
 		};
 		const catalog = scanAvailableModels([other, ember, paid], config, {});
@@ -539,11 +539,24 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 			gatewayModelIds: ["anthropic/claude-opus-5-5", "opencode-go/muse-ember-1.1-free", "antigravity-cli/gemini-4-hydrogen"],
 		};
 		const direct = fakeModel("meta", "muse-ember-1.1", { int: 40.8, input: 0.07, output: 0.35 });
-		const config = { ...DEFAULT_CONFIG, allowedProviders: [...DEFAULT_CONFIG.allowedProviders, "meta"] };
-		const keys = scanAvailableModels([...SAMPLE_MODELS, direct], config, {}, snapshot, now).map((m) => m.key);
+		const keys = scanAvailableModels([...SAMPLE_MODELS, direct], DEFAULT_CONFIG, {}, snapshot, now).map((m) => m.key);
 		expect(keys).toContain("meta/muse-ember-1.1");
 		expect(keys).toContain("anthropic/claude-opus-5-5");
 		expect(keys).not.toContain("antigravity-cli/gemini-4-neon"); // still dropped: gateway serves antigravity-cli without it
+	});
+
+	test("default empty allowedProviders accepts every available provider; explicit list narrows it", () => {
+		const openai = fakeModel("openai", "gpt-5.4", { int: 52, input: 2.5, output: 10 });
+		const openrouter = fakeModel("openrouter", "deepseek-r1", { int: 46, input: 0.5, output: 2 });
+		const anthropic = fakeModel("anthropic", "claude-opus-5-5", { int: 59 });
+		const all = scanAvailableModels([openai, openrouter, anthropic], DEFAULT_CONFIG, {}).map((m) => m.key);
+		expect(all).toEqual(["openai/gpt-5.4", "openrouter/deepseek-r1", "anthropic/claude-opus-5-5"]);
+		const narrow = scanAvailableModels(
+			[openai, openrouter, anthropic],
+			{ ...DEFAULT_CONFIG, allowedProviders: ["anthropic"] },
+			{},
+		).map((m) => m.key);
+		expect(narrow).toEqual(["anthropic/claude-opus-5-5"]);
 	});
 
 	test("a free override makes a priced promo model count as free", () => {

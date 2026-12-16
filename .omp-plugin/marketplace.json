@@ -9,15 +9,15 @@
 	"plugins": [
 		{
 			"name": "omp-smart-router",
-			"description": "Cost- and KV-cache-aware automatic (model, thinking_effort) router for omp: dynamic free-tier scanning, live 5h/7d quota pacing, and online tok/s calibration",
+			"description": "Difficulty-, scene-, AA-benchmark-, quota-, and KV-cache-aware automatic (model, thinking_effort) router for omp with multi-machine AA snapshot mirroring",
 			"source": "./",
-			"version": "0.1.0",
+			"version": "0.2.0",
 			"author": { "name": "Bin Ma" },
 			"homepage": "https://github.com/binkma-v/omp-smart-router",
 			"repository": "https://github.com/binkma-v/omp-smart-router",
 			"license": "MIT",
 			"category": "productivity",
-			"keywords": ["omp", "router", "models", "quota", "kv-cache", "cost-saving"]
+			"keywords": ["omp", "router", "models", "scenes", "artificial-analysis", "quota", "kv-cache", "cost-saving"]
 		}
 	]
 }

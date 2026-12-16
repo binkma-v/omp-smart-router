@@ -1,14 +1,17 @@
-import { describe, expect, test } from "bun:test";
-import {
+import { describe, expect, mock, test } from "bun:test";
+import type { GenericMessage } from "../src/antigravity-context.ts";
+
+// Mock peer package before loading module so standalone test runs and CI need no omp install.
+mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple: async () => ({ content: [] }) }));
+const {
 	ANTIGRAVITY_HARD_REPLAY_BYTES,
 	AntigravityContextManager,
-	type GenericMessage,
 	isAntigravityModel,
 	measureAntigravityReplayBytes,
 	parseReplayLimitError,
 	sliceUtf8Head,
 	sliceUtf8Tail,
-} from "../src/antigravity-context.ts";
+} = await import("../src/antigravity-context.ts");
 import { DEFAULT_CONFIG } from "../src/storage.ts";
 import type { AntigravityReplayConfig } from "../src/types.ts";
 

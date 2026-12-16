@@ -16,6 +16,12 @@
 
 ---
 
+## 终端实录
+
+<img src="assets/demo.gif" alt="OMP 终端实录：输入三条 /router dryrun 命令，预览论文写作、d4 编码和 d5 数学研究的路由" width="880">
+
+28 秒真实终端输出。`/router dryrun` 预览分类、选模和思考档位，不切换当前模型，也不执行任务。
+
 ## ✨ 核心特性
 
 | | 特性 | 说明 |
@@ -52,7 +58,7 @@
 # 正常路由
 router: d4 · auto/code/execution ↪ · keep-cache · claude-opus-5-5:high (frontier)
         │    │    │    │         │   │             └─ 当前模型:思考强度 (档位)
-        │    │    │    │         │   └─ 命中 KV 缓存保护 (ctx ≥ 16k)
+        │    │    │    │         │   └─ 保持当前模型以保护缓存，不代表实际命中
         │    │    │    │         └─ 续接上一任务
         │    │    │    └─ 阶段 (analysis / design / execution / verification / wrapup)
         │    │    └─ 当前场景域
@@ -103,12 +109,14 @@ router: d3 · auto/code/analysis · recovered · claude-opus-5-5:medium (frontie
 
 ## 🚀 快速开始
 
+先安装 [OMP](https://github.com/can1357/oh-my-pi)，并登录至少一个模型渠道。已验证 **OMP 19.7.0**，未验证更早版本。
+
 ```bash
 omp plugin marketplace add binkma-v/omp-smart-router
 omp plugin install omp-smart-router@binkma-v
 ```
 
-重启 `omp`，执行 `/router` 即可看到状态——路由器会自动接入已登录的全部 provider。
+重启 `omp`，执行 `/router` 查看状态。默认所有可用渠道都能参与选模，包括按量付费 API。如果只想使用特定账号，请在发第一条请求前设置 `allowedProviders`。
 
 <details>
 <summary>其他安装与升级方式</summary>
@@ -135,7 +143,7 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 | `/router` | 查看当前状态、场景、免费模型、实时额度与上次决策 |
 | `/router scene [auto\|<场景>]` | 查看或固定本会话场景（`general`、`code`、`agentic`、`writing`、`research`、`science`、`math`） |
 | `/router models` | 列出候选模型的有效智力分、来源、tok/s、额度压力与上下文窗口 |
-| `/router dryrun <请求>` | 仅预览该请求的分类、场景与目标模型，不真正发送 |
+| `/router dryrun <请求>` | 预览分类、场景、目标模型与思考档位，不派发任务 |
 | `/router aa` | 立即刷新 AA 数据（优先 `snapshotUrl`，否则 `apiKey`）并报告匹配覆盖率 |
 | `/router quota` | 刷新 5h / 7d / 月度额度窗口 |
 | `/router scan` | 刷新模型和额度；空闲且未锁定时，自动切离已不可用的当前模型 |
@@ -170,8 +178,8 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 | 选项 | 默认值 | 含义 |
 | :--- | :--- | :--- |
 | `enabled` | `true` | 全局开关 |
-| `allowedProviders` | `anthropic`、`openai-codex`、`antigravity-cli`、`opencode-go` | 允许路由的 provider 列表 |
-| `subscriptionProviders` | 同上 | 按套餐额度压力计价，不看标价 |
+| `allowedProviders` | `[]`（所有可用渠道） | 非空时，只允许列表中的渠道参与选模 |
+| `subscriptionProviders` | `anthropic`、`openai-codex`、`antigravity-cli`、`opencode-go` | 按套餐额度估算成本；如果某渠道用的是按量付费凭据，请将其从此列表移除 |
 | `opencodeGoPlan` | `"go"` | OpenCode Go 套餐档位（`"go"`、`"go-plus"`、`"go-teams"`），用于月度消耗计算 |
 | `classifierModels` | `[]`（自动） | 按顺序优先尝试的判断模型 |
 | `allowTrainingModels` | `false` | 是否允许参与数据训练的 `*-contributor` 模型 |
@@ -198,7 +206,8 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 
 ```bash
 # 在网关机启动（仅绑定 Tailscale / 内网 IP，不暴露公网）
-BUN_BE_BUN=1 omp ~/.omp/agent/extensions/smart-router/src/aa-mirror.ts --bind=100.99.163.49:4001
+# 把两处示例地址 192.0.2.10 替换为你的私网 IP。
+BUN_BE_BUN=1 omp ~/.omp/agent/extensions/smart-router/src/aa-mirror.ts --bind=192.0.2.10:4001
 ```
 
 提供接口：
@@ -210,7 +219,7 @@ BUN_BE_BUN=1 omp ~/.omp/agent/extensions/smart-router/src/aa-mirror.ts --bind=10
 ```json
 {
   "aa": {
-    "snapshotUrl": "http://100.99.163.49:4001/smart-router-aa.json"
+    "snapshotUrl": "http://192.0.2.10:4001/smart-router-aa.json"
   }
 }
 ```
@@ -263,6 +272,14 @@ flowchart LR
 </details>
 
 ---
+
+## 常见问题
+
+**路由分类会把什么发给模型渠道？** 判断模型会收到有限长度的当前请求摘录和最近最多四轮的结构化元数据，不会收到原始聊天记录或工具输出。`/router dryrun` 也一样。主模型请求和可选的 Antigravity 重放处理是另外两条路径。
+
+**会用到付费 API 吗？** 会。`subscriptionProviders` 只改变路由器的成本估算，不改变渠道的实际扣费规则。判断模型调用和主模型请求都可能按量计费。用 `allowedProviders` 限定路由器可以选择的渠道。
+
+**状态栏的 `keep-cache` 代表按缓存价格扣费吗？** 不代表。它表示路由器保留了当前模型，避免不必要的切换；是否真的命中缓存以及如何扣费，由模型渠道决定。
 
 ## 🔒 本地数据
 

@@ -317,7 +317,7 @@ export function scanAvailableModels(
 	aaSnapshot?: AaSnapshot,
 ): DiscoveredModel[] {
 	const aaIndex = aaSnapshot && Object.keys(aaSnapshot.models).length ? buildAaIndex(aaSnapshot) : undefined;
-	const allowed = new Set(config.allowedProviders);
+	const allowed = config.allowedProviders.length > 0 ? new Set(config.allowedProviders) : undefined;
 	const discovered: DiscoveredModel[] = [];
 	const seen = new Set<string>();
 
@@ -332,7 +332,7 @@ export function scanAvailableModels(
 		: undefined;
 
 	for (const model of models) {
-		if (!allowed.has(model.provider)) continue;
+		if (allowed && !allowed.has(model.provider)) continue;
 		if (!isChatEligibleModel(model)) continue;
 
 		const key = `${model.provider}/${model.id}`;

@@ -434,6 +434,10 @@ export function formatQuotaReport(
 		ageSec >= 0 ? `Provider Quotas (updated ${ageSec}s ago):` : "Provider Quotas (not fetched yet):";
 
 	const lines = [header];
+	if (allowedProviders.length === 0) {
+		lines.push("  (no providers discovered yet)");
+		return lines.join("\n");
+	}
 	for (const provider of allowedProviders) {
 		const state = snapshot.providers[provider];
 		if (!state) {

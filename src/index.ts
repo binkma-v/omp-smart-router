@@ -159,6 +159,15 @@ function formatTrimSummary(stats: TrimStats): string {
 	return `Antigravity ${scope}replay ${stats.mode}: ${beforeK} -> ${afterK}${tail}`;
 }
 
+function reportProviders(
+	config: RouterConfig,
+	catalog: readonly DiscoveredModel[],
+	quota: QuotaSnapshot,
+): string[] {
+	if (config.allowedProviders.length > 0) return config.allowedProviders;
+	return [...new Set([...catalog.map((m) => m.model.provider), ...Object.keys(quota.providers)])];
+}
+
 function formatStatusReport(
 	config: RouterConfig,
 	scene: SceneState,
@@ -169,14 +178,19 @@ function formatStatusReport(
 	lastTrim?: TrimStats,
 ): string {
 	const freeList = catalog.filter((m) => m.isFree).map((m) => m.key);
+	const providers = reportProviders(config, catalog, quota);
+	const providerSummary =
+		config.allowedProviders.length > 0
+			? config.allowedProviders.join(", ")
+			: `all (${providers.join(", ") || "none"})`;
 	const lines = [
 		`Smart Router: ${config.enabled && !scene.modelOff ? "ON" : "OFF"}${pinned ? " (PINNED for this session)" : ""}`,
 		`Scene: ${sceneLabel(scene)} · model: ${scene.modelOff ? "manual" : pinned ? "pinned" : config.enabled ? "auto" : "off"}`,
-		`Providers: ${config.allowedProviders.join(", ")}`,
+		`Providers: ${providerSummary}`,
 		`Models scanned: ${catalog.length} (${freeList.length} free: ${freeList.join(", ") || "none"})`,
 		`Config: ${CONFIG_PATH}`,
 		"",
-		formatQuotaReport(quota, config.allowedProviders, Date.now(), config.lowUsageHours),
+		formatQuotaReport(quota, providers, Date.now(), config.lowUsageHours),
 	];
 
 	if (lastDecision) {
@@ -252,7 +266,11 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	const triggerQuotaRefresh = (): Promise<void> => {
 		if (quotaRefreshInFlight) return quotaRefreshInFlight;
 
-		const allowancesDue = config.allowedProviders.includes(ALLOWANCE_PROVIDER) &&
+		const allowanceAllowed =
+			config.allowedProviders.length === 0 || config.allowedProviders.includes(ALLOWANCE_PROVIDER);
+		const allowancesDue =
+			allowanceAllowed &&
+			(catalog.length === 0 || catalog.some((m) => m.model.provider === ALLOWANCE_PROVIDER)) &&
 			Date.now() - (quota.allowances?.fetchedAt ?? 0) >= ALLOWANCE_TTL_MS;
 		quotaRefreshInFlight = Promise.all([
 			fetchQuotaSnapshot(undefined, config.lowUsageHours),
@@ -325,7 +343,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		}
 	};
 
-	const quotaWithCooldowns = (now = Date.now()): QuotaSnapshot => {
+	const quotaWithCooldowns = (now = Date.now(), available?: readonly { provider: string }[]): QuotaSnapshot => {
 		let providers = quota.providers;
 		const observed = new Map<string, number>();
 		for (const [model, stats] of Object.entries(telemetry)) {
@@ -334,7 +352,16 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				observed.set(provider, Math.max(observed.get(provider) ?? 0, stats.blockedUntil!));
 			}
 		}
-		for (const provider of config.allowedProviders) {
+		const providersToCheck =
+			config.allowedProviders.length > 0
+				? config.allowedProviders
+				: [...new Set([
+						...(available ? available.map(m => m.provider) : catalog.map(m => m.model.provider)),
+						...config.subscriptionProviders,
+						...Object.keys(quota.providers),
+						...observed.keys(),
+					])];
+		for (const provider of providersToCheck) {
 			const until = Math.max(loadProviderCooldown(provider), observed.get(provider) ?? 0);
 			if (until <= now) continue;
 			if (providers === quota.providers) providers = { ...providers };
@@ -366,7 +393,8 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		}
 		config = loadConfig();
 		telemetry = loadTelemetry();
-		catalog = scanAvailableModels(ctx.modelRegistry.getAvailable(), config, telemetry, quotaWithCooldowns(now), now, aaSnapshot);
+		const available = ctx.modelRegistry.getAvailable();
+		catalog = scanAvailableModels(available, config, telemetry, quotaWithCooldowns(now, available), now, aaSnapshot);
 		lastScanAt = now;
 		return catalog;
 	};
@@ -1040,8 +1068,9 @@ export default function smartRouter(pi: ExtensionAPI): void {
 
 			if (cmd === "quota") {
 				await triggerQuotaRefresh();
-				refreshCatalog(ctx, true);
-				ctx.ui.notify(formatQuotaReport(quotaWithCooldowns(), config.allowedProviders, Date.now(), config.lowUsageHours), "info");
+				const scanned = refreshCatalog(ctx, true);
+				const q = quotaWithCooldowns();
+				ctx.ui.notify(formatQuotaReport(q, reportProviders(config, scanned, q), Date.now(), config.lowUsageHours), "info");
 				return;
 			}
 
