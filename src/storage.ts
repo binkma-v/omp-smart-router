@@ -1,13 +1,15 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { QuotaSnapshot, RouterConfig, TelemetryEntry, TelemetryStore } from "./types.ts";
+import { AA_REFRESH_MS } from "./aa.ts";
+import { DEFAULT_TASK_PROFILES, type AaSnapshot, type QuotaSnapshot, type RouterConfig, type TelemetryEntry, type TelemetryStore } from "./types.ts";
 
 const AGENT_DIR = path.join(os.homedir(), ".omp", "agent");
 export const CONFIG_PATH = path.join(AGENT_DIR, "smart-router.json");
 export const TELEMETRY_PATH = path.join(AGENT_DIR, "smart-router-telemetry.json");
 export const QUOTA_PATH = path.join(AGENT_DIR, "smart-router-quota.json");
 export const DECISION_LOG_PATH = path.join(AGENT_DIR, "smart-router-decisions.jsonl");
+export const AA_SNAPSHOT_PATH = path.join(AGENT_DIR, "smart-router-aa.json");
 
 export const DEFAULT_CONFIG: RouterConfig = {
 	enabled: true,
@@ -45,6 +47,8 @@ export const DEFAULT_CONFIG: RouterConfig = {
 		recentBudgetBytes: 95_000,
 		summarizeTimeoutMs: 12_000,
 	},
+	aa: { refreshIntervalMs: AA_REFRESH_MS },
+	taskProfiles: structuredClone(DEFAULT_TASK_PROFILES),
 	modelOverrides: {},
 };
 
@@ -95,6 +99,14 @@ export function loadConfig(): RouterConfig {
 			...DEFAULT_CONFIG.antigravityReplay,
 			...(raw.antigravityReplay ?? {}),
 		},
+		aa: {
+			...DEFAULT_CONFIG.aa,
+			...(raw.aa ?? {}),
+		},
+		taskProfiles: {
+			...structuredClone(DEFAULT_TASK_PROFILES),
+			...raw.taskProfiles,
+		},
 		modelOverrides: {
 
 			...DEFAULT_CONFIG.modelOverrides,
@@ -122,6 +134,18 @@ export function loadTelemetry(): TelemetryStore {
 
 export function saveTelemetry(store: TelemetryStore): void {
 	writeJsonAtomic(TELEMETRY_PATH, store);
+}
+
+export function loadAaSnapshot(): AaSnapshot {
+	const raw = readJsonSafe<AaSnapshot>(AA_SNAPSHOT_PATH);
+	if (raw && typeof raw.fetchedAt === "number" && raw.models && typeof raw.models === "object") {
+		return { fetchedAt: raw.fetchedAt, models: raw.models, webMatches: raw.webMatches };
+	}
+	return { fetchedAt: 0, models: {} };
+}
+
+export function saveAaSnapshot(snapshot: AaSnapshot): void {
+	writeJsonAtomic(AA_SNAPSHOT_PATH, snapshot);
 }
 
 export function loadQuotaSnapshot(): QuotaSnapshot {

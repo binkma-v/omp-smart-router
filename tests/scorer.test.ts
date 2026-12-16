@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { scanAvailableModels } from "../src/catalog.ts";
 import { computeProviderQuotaState, detectGatewayEndpoint, trackQuotaUsage } from "../src/quota.ts";
-import { chooseRoute, evaluateMidTaskEscalation } from "../src/scorer.ts";
+import { capabilityDelta, chooseRoute, evaluateMidTaskEscalation, type RouteInput } from "../src/scorer.ts";
 import { DEFAULT_CONFIG } from "../src/storage.ts";
 import type { Classification, QuotaSnapshot, TelemetryStore } from "../src/types.ts";
 
@@ -162,6 +162,16 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		catalog[0]!.quotaExhausted = true;
 		catalog[1]!.quotaExhausted = false;
 		expect(chooseRoute({ ...input, classification: easyTurn })?.chosen.isFree).toBe(false);
+	});
+
+	test("stable scenes retain a qualified incumbent, not an exhausted or underpowered one", () => {
+		const catalog = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {});
+		const current = catalog.find(m => m.model.id === "claude-opus-5-5")!;
+		const input = { catalog, config: DEFAULT_CONFIG, classification: easyTurn, currentModelKey: current.key, stableScene: true, contextTokens: 22_000 };
+		expect(chooseRoute(input)?.chosen.modelKey).toBe(current.key);
+		current.quotaExhausted = true;
+		expect(chooseRoute(input)?.chosen.isFree).toBe(true);
+		expect(chooseRoute({ ...input, currentModelKey: catalog[0]!.key, classification: hardResearchTurn })?.chosen.intelligence).toBeGreaterThanOrEqual(58);
 	});
 
 	test("labels missing scores and honors per-effort overrides without changing the OMP catalog", () => {
@@ -806,6 +816,106 @@ providers:
 		expect(freeModel).toBeDefined();
 		expect(freeModel.quotaExhausted).toBe(false);
 		expect(freeModel.quotaPressure).toBe(1);
+	});
+});
+
+describe("AA capability blend", () => {
+	const coderCaps = { general: 50, coding: 90, agentic: 80, engineering: 40, legal: 30 };
+	const writerCaps = { general: 50, coding: 40, engineering: 70, legal: 90, strategy: 80 };
+	const setup = (extraOverrides: Record<string, unknown> = {}) => {
+		const config = {
+			...DEFAULT_CONFIG,
+			modelOverrides: {
+				"opencode-go/coder": { capabilities: coderCaps },
+				"opencode-go/writer": { capabilities: writerCaps },
+				...extraOverrides,
+			},
+		};
+		const models = [fakeModel("opencode-go", "coder", { int: 50 }), fakeModel("opencode-go", "writer", { int: 52 })];
+		return { config, catalog: scanAvailableModels(models, config, {}) };
+	};
+	const d5 = (over: Partial<Classification>): Classification => ({
+		difficulty: 5, kind: "qa", outputScale: "l", expectedOutputTokens: 2200,
+		classifierMs: 0, source: "heuristic", ...over,
+	});
+
+	test("writing tasks reward the legal/strategy-strong model despite a lower coding profile", () => {
+		const { config, catalog } = setup();
+		const route = chooseRoute({ catalog, config, contextTokens: 0, classification: d5({ domain: "writing" }) });
+		expect(route?.chosen.modelKey).toBe("opencode-go/writer");
+		expect(route?.chosen.baseIntelligence).toBe(52);
+		expect(route?.chosen.capabilityDelta).toBeCloseTo(8.05);
+		expect(route?.chosen.intelligence).toBeCloseTo(60.05);
+		expect(route?.chosen.intelligenceSource).toBe("aa");
+	});
+
+	test("code tasks reward the coding/agentic-strong model, with kind as the domain fallback", () => {
+		const { config, catalog } = setup();
+		const route = chooseRoute({ catalog, config, contextTokens: 0, classification: d5({ kind: "code" }) });
+		expect(route?.chosen.modelKey).toBe("opencode-go/coder");
+		expect(route?.chosen.capabilityDelta).toBeCloseTo(6.825);
+		expect(route?.chosen.intelligence).toBeCloseTo(56.825);
+	});
+
+	test("code profile falls back to engineering when coding/agentic are absent (free API)", () => {
+		const config = {
+			...DEFAULT_CONFIG,
+			modelOverrides: {
+				"opencode-go/coder": { capabilities: { general: 50, engineering: 65 } },
+				"opencode-go/writer": { capabilities: { general: 50, engineering: 45 } },
+			},
+		};
+		const models = [fakeModel("opencode-go", "coder", { int: 50 }), fakeModel("opencode-go", "writer", { int: 52 })];
+		const catalog = scanAvailableModels(models, config, {});
+		const route = chooseRoute({ catalog, config, contextTokens: 0, classification: d5({ kind: "code" }) });
+		expect(route?.chosen.modelKey).toBe("opencode-go/coder");
+		expect(route?.chosen.capabilityDelta).toBeCloseTo(3.28125);
+	});
+
+	test("a scene pool excludes stronger models even when stable and never falls back outside it", () => {
+		const { catalog, config } = setup();
+		const input: RouteInput = {
+			config: { ...config, sceneModels: { writing: ["opencode-go/coder"] } },
+			catalog, classification: d5({ domain: "writing" }), contextTokens: 0,
+			currentModelKey: "opencode-go/writer", stableScene: true,
+		};
+		expect(chooseRoute(input)?.chosen.modelKey).toBe("opencode-go/coder");
+		catalog.find(m => m.key === "opencode-go/coder")!.quotaExhausted = true;
+		expect(chooseRoute(input)).toBeUndefined();
+	});
+
+	test("general tasks and models without AA scores are unchanged", () => {
+		const { config, catalog } = setup();
+		const route = chooseRoute({ catalog, config, contextTokens: 0, classification: d5({}) });
+		expect(route?.chosen.modelKey).toBe("opencode-go/writer");
+		expect(route?.chosen.capabilityDelta).toBe(0);
+		expect(route?.chosen.intelligence).toBe(52);
+		const bare = scanAvailableModels([fakeModel("opencode-go", "coder", { int: 50 })], DEFAULT_CONFIG, {});
+		expect(capabilityDelta(bare[0]!, "code", DEFAULT_CONFIG)).toBe(0);
+	});
+
+	test("explicit per-effort overrides stay authoritative over AA scores", () => {
+		const all44 = { low: 44, medium: 44, high: 44, xhigh: 44, max: 44 };
+		const { config, catalog } = setup({ "opencode-go/writer": { capabilities: writerCaps, intelligence: all44 } });
+		const writerOnly = catalog.filter((m) => m.key === "opencode-go/writer");
+		const route = chooseRoute({ catalog: writerOnly, config, contextTokens: 0, classification: d5({ domain: "writing" }) });
+		expect(route?.chosen.intelligence).toBe(44);
+		expect(route?.chosen.capabilityDelta).toBe(0);
+		expect(route?.chosen.intelligenceSource).toBe("override");
+	});
+
+	test("delta is capped and requires a general reference score", () => {
+		const config = {
+			...DEFAULT_CONFIG,
+			modelOverrides: { "opencode-go/x": { capabilities: { general: 0, coding: 500 } } },
+		};
+		const catalog = scanAvailableModels([fakeModel("opencode-go", "x", { int: 40 })], config, {});
+		expect(capabilityDelta(catalog[0]!, "code", config)).toBe(12);
+		const noRef = scanAvailableModels([fakeModel("opencode-go", "x", { int: 40 })], {
+			...DEFAULT_CONFIG,
+			modelOverrides: { "opencode-go/x": { capabilities: { coding: 90 } } },
+		}, {});
+		expect(capabilityDelta(noRef[0]!, "code", DEFAULT_CONFIG)).toBe(0);
 	});
 });
 

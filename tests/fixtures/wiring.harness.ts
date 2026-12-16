@@ -44,8 +44,11 @@ function model(provider: string, id: string, int: number, free = false) {
 	};
 }
 
+const saved: unknown[] = [];
+
 describe("extension wiring", () => {
 	test("logs routes, outcomes and a manual model change", async () => {
+		// Load only after the test judge has replaced the provider module.
 		const { default: smartRouter } = await import("../../src/index.ts");
 		const muse = model("opencode-go", "muse-ember-1.1-free", 40.8, true);
 		const opus = model("anthropic", "claude-opus-5-5", 59.1);
@@ -61,6 +64,7 @@ describe("extension wiring", () => {
 		const pi = {
 			on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<void>) => handlers.set(name, fn),
 			registerCommand() {},
+			appendEntry: (type: string, data: unknown) => saved.push({ type: "custom", customType: type, data }),
 			setModel: async (next: unknown) => { ctx.model = next; return true; },
 			setThinkingLevel: (level: string) => { thinking = level; },
 			getThinkingLevel: () => thinking,
@@ -75,7 +79,7 @@ describe("extension wiring", () => {
 		await fire("turn_end", { message: { role: "assistant", stopReason: "stop", content: [], usage: { output: 0 } }, toolResults: [] });
 		await fire("agent_end");
 
-		// The user switches to Opus by hand; the next prompt records that before re-routing.
+		// The next prompt must not undo a manual choice, even for a trivial task.
 		ctx.model = opus;
 		thinking = "high";
 		judgeReply = '{"d":5,"k":"research","phase":"design","out":"l","follow":false,"goal":"derive recovery invariants","reasoning":0.95,"novelty":0.9,"complexity":0.9,"uncertainty":0.8,"execution":0.1,"confidence":0.9}';
@@ -83,7 +87,7 @@ describe("extension wiring", () => {
 
 		const file = path.join(home, ".omp", "agent", "smart-router-decisions.jsonl");
 		const records = fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-		expect(records.map((r) => r.t)).toEqual(["route", "outcome", "override", "route"]);
+		expect(records.map((r) => r.t)).toEqual(["route", "outcome", "override"]);
 		expect(records[0]).toMatchObject({
 			session: "s1", applied: true, switched: true,
 			prompt: { excerpt: "把标题里的 CUDA 改成大写" },
@@ -96,10 +100,12 @@ describe("extension wiring", () => {
 			from: { model: "opencode-go/muse-ember-1.1-free", effort: "max" },
 			to: { model: "anthropic/claude-opus-5-5", effort: "high" }, direction: 1,
 		});
-		expect(records[3]).toMatchObject({ cls: { d: 5 }, chosen: { model: "anthropic/claude-opus-5-5", billing: "subscription" } });
+		expect(ctx.model).toBe(opus);
+		expect(thinking).toBe("high");
 	});
 
 	test("classifies once per prompt, routes easy-turn subagents cheaply, and measures first-token latency", async () => {
+		// Load only after the test judge has replaced the provider module.
 		const { default: smartRouter } = await import("../../src/index.ts");
 		const muse = model("opencode-go", "muse-ember-1.1-free", 40.8, true);
 		const opus = model("anthropic", "claude-opus-5-5", 59.1);
@@ -115,6 +121,7 @@ describe("extension wiring", () => {
 		smartRouter({
 			on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, fn),
 			registerCommand() {},
+			appendEntry: (type: string, data: unknown) => saved.push({ type: "custom", customType: type, data }),
 			setModel: async (next: unknown) => { ctx.model = next; return true; },
 			setThinkingLevel: (level: string) => { thinking = level; },
 			getThinkingLevel: () => thinking,
@@ -159,15 +166,117 @@ describe("extension wiring", () => {
 		expect(await fire("before_subagent_spawn", { agent: "task", modelRole: "task", patterns: [] }))
 			.toMatchObject({ model: ["anthropic/claude-opus-5-5", "opencode-go/muse-ember-1.1-free:max"] });
 
+		// OMP delivers queued and steering inputs through before_agent_start
+		// without ending the active task or publishing a completed branch entry.
+		const effort = thinking;
+		const followUps = ["只改第二节", "还有，别动实验数据"];
+		for (const prompt of followUps) {
+			judgeReply = '{"d":1,"k":"code","dom":"code","phase":"execution","follow":false}';
+			await fire("turn_start");
+			await fire("before_agent_start", { reason: "prompt", prompt });
+			expect(ctx.model).toBe(opus);
+			expect(thinking).toBe(effort);
+		}
+
 		const file = path.join(home, ".omp", "agent", "smart-router-decisions.jsonl");
 		const records = fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((r) => r.session === "s2");
-		expect(records.filter((r) => r.t === "route").length).toBe(3);
+		const routes = records.filter((r) => r.t === "route");
+		expect(routes.slice(0, 3).map(r => r.prompt.excerpt)).toEqual(["SMTP 是啥", "SMTP 是啥", "推导状态迁移中断后的恢复不变量"]);
+		expect(routes.slice(3).map(r => [r.prompt.excerpt, r.cls.d, r.cls.domain, r.switched])).toEqual(
+			followUps.map(prompt => [prompt, 5, "research", false]),
+		);
 		expect(records.filter((r) => r.t === "subagent").map((r) => r.to.model)).toEqual([
 			"opencode-go/muse-ember-1.1-free", "anthropic/*", "anthropic/claude-opus-5-5",
 		]);
 	});
 
+	test("session scenes are automatic by default, sticky, and independent of model overrides", async () => {
+		// Load only after the test judge has replaced the provider module.
+		const { default: smartRouter } = await import("../../src/index.ts");
+		const muse = model("opencode-go", "muse-ember-1.1-free", 40.8, true);
+		const opus = model("anthropic", "claude-opus-5-5", 59.1);
+		let session = "scenes";
+		const entries: { type: string; customType?: string; data?: unknown; role?: string; model?: string }[] = [];
+		const notices: string[] = [];
+		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
+		const ctx = {
+			agent: { kind: "main" }, hasUI: true, model: opus,
+			ui: { setStatus() {}, notify(text: string) { notices.push(text); } },
+			sessionManager: { getSessionId: () => session, getBranch: () => entries, getLeafId: () => "leaf" },
+			modelRegistry: { getAvailable: () => [muse, opus], getApiKey: async () => "key" },
+			getContextUsage: () => ({ tokens: 2_000 }),
+		};
+		let command!: (args: string, ctx: unknown) => Promise<void>;
+		let thinking = "medium";
+		smartRouter({
+			on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, fn),
+			registerCommand: (_: string, { handler }: { handler: typeof command }) => { command = handler; },
+			appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
+			getThinkingLevel: () => thinking,
+			setThinkingLevel: (level: string) => { thinking = level; },
+			setModel: async (next: typeof opus) => { ctx.model = next; return true; },
+		} as never);
+		const fire = (name: string, event: unknown = {}) => handlers.get(name)!(event, ctx);
+		const status = async () => { await command("scene", ctx); return notices.at(-1); };
+		const prompt = async (dom: string, d: number) => {
+			judgeReply = JSON.stringify({ dom, d, k: dom === "code" ? "code" : "research", out: "m" });
+			await fire("before_agent_start", { reason: "prompt", prompt: `work on ${dom} at d${d}` });
+			await fire("turn_start");
+			await fire("agent_end");
+		};
+		await fire("session_start");
+		expect(await status()).toContain("auto/general · model: auto");
+		await prompt("writing", 5);
+		await prompt("code", 2);
+		expect(await status()).toContain("auto/writing");
+		expect(ctx.model).toBe(opus);
+		await prompt("code", 2);
+		expect(await status()).toContain("auto/code");
+		expect(ctx.model).toBe(muse);
+		await command("scene science", ctx);
+		await fire("session_tree");
+		expect(await status()).toContain("manual/science");
+		await prompt("writing", 5);
+		expect(ctx.model).toBe(opus);
+		expect(await status()).toContain("manual/science · model: auto");
+		await command("scene auto", ctx);
+		await command("dryrun pretend to switch", ctx);
+		expect(await status()).toContain("auto/general");
+		await prompt("agentic", 2);
+		expect(await status()).toContain("auto/agentic · model: auto");
+		expect(ctx.model).toBe(muse);
+		thinking = "high";
+		expect(await status()).toContain("model: auto");
+		ctx.model = opus;
+		entries.push({ type: "model_change", role: "fallback", model: "anthropic/claude-opus-5-5" });
+		expect(await status()).toContain("model: auto");
+		ctx.model = muse;
+		entries.push({ type: "model_change", role: "default", model: "opencode-go/muse-ember-1.1-free" });
+		const calls = judgeCalls;
+		await fire("input");
+		await prompt("code", 5);
+		expect(judgeCalls).toBe(calls);
+		expect(ctx.model).toBe(muse);
+		expect(await status()).toContain("model: off");
+		expect(await fire("before_subagent_spawn", { patterns: [] })).toBeUndefined();
+		session = "other";
+		await fire("session_switch");
+		expect(await status()).toContain("auto/general · model: auto");
+		session = "scenes";
+		await fire("session_switch");
+		expect(await status()).toContain("model: off");
+		await command("on", ctx);
+		await prompt("code", 5);
+		expect(ctx.model).toBe(opus);
+		await command("off", ctx);
+		await command("scene writing", ctx);
+		expect(await status()).toContain("manual/writing · model: off");
+		await command("on", ctx);
+		expect(await status()).toContain("manual/writing · model: auto");
+	});
+
 	test("antigravity context hook trims/summarizes >150KB replays, locks prefix, and recovers without 24h quarantine", async () => {
+		// Load only after the test judge has replaced the provider module.
 		const { default: smartRouter } = await import("../../src/index.ts");
 		const { measureAntigravityReplayBytes } = await import("../../src/antigravity-context.ts");
 		const muse = model("opencode-go", "muse-ember-1.1-free", 40.8, true);
@@ -189,6 +298,7 @@ describe("extension wiring", () => {
 		smartRouter({
 			on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, fn),
 			registerCommand() {},
+			appendEntry: (type: string, data: unknown) => saved.push({ type: "custom", customType: type, data }),
 			setModel: async (next: unknown) => { ctx.model = next; return true; },
 			setThinkingLevel: (level: string) => { thinking = level; },
 			getThinkingLevel: () => thinking,
@@ -289,6 +399,7 @@ describe("extension wiring", () => {
 	});
 
 	test("account limits survive a scan and skip sibling models; declined switches try the next route", async () => {
+		// Load only after the test judge has replaced the provider module.
 		const { default: smartRouter } = await import("../../src/index.ts");
 		const neon = model("antigravity-cli", "gemini-4-neon", 60);
 		const hydrogen = model("antigravity-cli", "gemini-4-hydrogen", 59);

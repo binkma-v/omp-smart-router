@@ -67,12 +67,21 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 | :--- | :--- |
 | `/router` | 状态、免费模型、额度、上一次决策 |
 | `/router models` | 候选模型的智力分、tok/s、额度压力 |
+| `/router scene` | 查看本会话的场景和选模状态 |
+| `/router scene writing` | 固定场景，模型仍自动选。可选 `writing`、`research`、`science`、`math`、`code`、`agentic`、`general`，用 `auto` 恢复自动识别 |
+| `/router aa` | 立即刷新 AA 数据，查看 API、网页补分和本地匹配数量 |
 | `/router quota` | 刷新 5h / 7d / 月度用量 |
 | `/router dryrun <请求>` | 只看这条请求会被派给谁，不真正发送 |
 | `/router log [天数]` | 最近的决策汇总 |
 | `/router scan` | 刷新模型和额度；空闲且未锁定时，切换已不可用的当前模型 |
 | `/router pin` · `unpin` | 锁定或解锁本会话的模型 |
 | `/router on` · `off` | 打开或关闭自动路由 |
+
+默认自动识别场景、自动选模。手动换模型后，下次输入或使用路由命令时仅停用本会话的路由，`/router on` 恢复；显式 `/router off` 是全局设置。单独调思考档位不会关闭路由。连续两次识别到另一明确场景才自动切换。高难度或长上下文会话中，只要当前模型健康且仍达标，优先保持它。
+
+高难任务还在执行或等待你的澄清时，短句补充不会单独降档；明确换任务仍会重新评估。纯题外问可用 OMP 的 `/btw`，不把问答写入主会话。
+
+用 `sceneModels` 限定某个场景的自动选模范围，例如 `"sceneModels": {"writing": ["anthropic/claude-opus-5-5", "antigravity-cli/gemini-4-neon"]}`。它只限制路由器选出的模型，不是访问控制：池为空时主会话提示并保留原模型，子任务不派发。
 
 ## ⚙️ 配置
 
@@ -106,8 +115,26 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 | `weights` | latency 1.0 · prefill 1.4 · output 0.9 · quota 0.75 | 各项成本的权重 |
 | `decisionLog` | `true` | 记录本地决策日志 |
 | `modelOverrides` | `{}` | 按模型覆盖：`intelligence`、`baseTps`、`quotaWeight`、`disabled`、`free`、`freeWeight`（默认 1，越高越优先选达标的免费模型） |
+| `taskProfiles` | 见下 | 任务域 → AA 分维度的权重，可按域部分覆盖 |
+| `capabilityBlend` | `0.35` | AA 分相对偏差折算到 OMP 智力分的比例（总调整封顶 ±12） |
 
 </details>
+
+### 按任务域借用 Artificial Analysis 分数
+
+以 OMP 综合智力分为基线，按场景参考模型相对自身综合分的强项。API 提供综合分和六项能力指数。缺少分项时，按同一模型版本 ID 合并 [AA 公开榜单](https://artificialanalysis.ai/leaderboards/models) 的原始评测，按各项排名合成 coding、agentic、science 相对分，**不是 AA 官方指数**。网页不可用时只用 API，不做本地模型评测。代码场景也参考工程，科研参考科学和工程；写作用法律、策略和综合分作近似，不代表真实论文写作评分。手填 `capabilities` 优先于自动数据，分档 `intelligence` 覆盖优先于两者。
+
+**自动从 AA 拉取（推荐）**：在 artificialanalysis.ai 拿免费 key，设环境变量 `AA_API_KEY` 或写 `"aa": { "apiKey": "…" }`。router 会分页拉取 `/api/v2/language/models/free` 并把快照缓存在 `smart-router-aa.json`（默认每 24 小时后台刷新，失败不影响路由），按 slug/名称规范化后精确匹配本地模型 id（代号模型对不上就是对不上，不做模糊猜测）。`/router aa` 手动立即刷新并回报匹配数。手动填分仍保留：
+
+```json
+{
+  "aa": { "apiKey": "…", "refreshIntervalMs": 86400000 },
+  "modelOverrides": {
+    "anthropic/claude-opus-5-5": { "capabilities": { "general": 55, "coding": 62, "legal": 58 } }
+  },
+  "taskProfiles": { "writing": { "legal": 0.5, "general": 0.2 } }
+}
+```
 
 ## 🔍 工作原理
 

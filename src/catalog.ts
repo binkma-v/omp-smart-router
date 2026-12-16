@@ -1,7 +1,9 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { ALLOWANCE_PROVIDER, allowanceQuotaWeight } from "./allowance.ts";
+import { buildAaIndex, matchAaCapabilities } from "./aa.ts";
 import { computeProviderQuotaState } from "./quota.ts";
 import {
+	type AaSnapshot,
 	type DiscoveredModel,
 	EFFORT_LEVELS,
 	type EffortLevel,
@@ -312,7 +314,9 @@ export function scanAvailableModels(
 	telemetry: TelemetryStore,
 	quotaSnapshot?: QuotaSnapshot,
 	now = Date.now(),
+	aaSnapshot?: AaSnapshot,
 ): DiscoveredModel[] {
+	const aaIndex = aaSnapshot && Object.keys(aaSnapshot.models).length ? buildAaIndex(aaSnapshot) : undefined;
 	const allowed = new Set(config.allowedProviders);
 	const discovered: DiscoveredModel[] = [];
 	const seen = new Set<string>();
@@ -357,10 +361,23 @@ export function scanAvailableModels(
 			? profile.baseTtftMs * (1 - trust) + stats.emaTtftMs * trust
 			: profile.baseTtftMs;
 
+		const rawCaps = config.modelOverrides[key]?.capabilities;
+		const manualCaps = rawCaps
+			? Object.fromEntries(Object.entries(rawCaps).filter(([, v]) =>
+				typeof v === "number" && Number.isFinite(v) && v >= 0))
+			: undefined;
+		// Manual capabilities win; otherwise fall back to the auto-fetched AA snapshot.
+		const capabilities = manualCaps && Object.keys(manualCaps).length
+			? manualCaps
+			: aaIndex
+				? matchAaCapabilities(aaIndex, model.id, model.name)?.capabilities
+				: undefined;
+
 		discovered.push({
 			key,
 			intelligence: nativeInt ?? ESTIMATED_INT[profile.tier],
 			intelligenceSource: nativeInt === undefined ? "estimate" : "omp",
+			capabilities: capabilities && Object.keys(capabilities).length ? capabilities : undefined,
 			model,
 			isFree: free,
 			supportedEfforts: resolveSupportedEfforts(model),

@@ -1,7 +1,12 @@
 import {
 	type Billing,
 	type CandidateEvaluation,
+	CAPABILITY_BLEND,
+	CAPABILITY_DELTA_CAP,
+	type CapabilityKey,
 	type Classification,
+	DEFAULT_TASK_PROFILES,
+	domainForKind,
 	CONTEXT_WEIGHT_BY_DIFFICULTY,
 	DIFFICULTY_MIN_INTELLIGENCE,
 	type Difficulty,
@@ -16,10 +21,13 @@ import {
 	type MidTaskState,
 	type RouteDecision,
 	type RouterConfig,
+	type TaskDomain,
 	THINKING_TOKEN_RATIO,
 } from "./types.ts";
 
 export interface RouteInput {
+	/** Keep a large session's incumbent only while it still clears this turn's requirements. */
+	stableScene?: boolean;
 	catalog: readonly DiscoveredModel[];
 	classification: Classification;
 	currentModelKey?: string;
@@ -50,6 +58,50 @@ function reasoningEfforts(item: DiscoveredModel, input: RouteInput, difficulty: 
 	return eligible.length ? eligible : item.supportedEfforts.slice(-1);
 }
 
+/**
+ * AA relative-strength adjustment for a task domain, in OMP int points.
+ * Each AA dimension contributes (score - the model's own "general" score), so a
+ * model strong at coding relative to its general level gains on code tasks and
+ * loses nothing on general ones. Missing dimensions are dropped and the rest
+ * renormalized; "writing" (no AA board) falls back to legal/strategy/general.
+ * Returns 0 when the model has no usable AA scores.
+ */
+export function capabilityDelta(
+	item: DiscoveredModel,
+	domain: TaskDomain,
+	config: RouterConfig,
+): number {
+	const caps = item.capabilities;
+	if (!caps) return 0;
+	const weights = { ...DEFAULT_TASK_PROFILES[domain], ...(config.taskProfiles?.[domain] ?? {}) };
+	const scoreOf = (key: CapabilityKey): number | undefined => {
+		const v = caps[key];
+		if (typeof v === "number" && Number.isFinite(v) && v >= 0) return v;
+		if (key === "writing") {
+			const fb = [caps.legal, caps.strategy, caps.general]
+				.filter((x): x is number => typeof x === "number" && Number.isFinite(x) && x >= 0);
+			return fb.length ? fb.reduce((a, b) => a + b, 0) / fb.length : undefined;
+		}
+		return undefined;
+	};
+	const reference = scoreOf("general");
+	if (reference === undefined) return 0;
+	let weighted = 0;
+	let totalWeight = 0;
+	for (const [key, w] of Object.entries(weights)) {
+		if (typeof w !== "number" || !Number.isFinite(w) || w <= 0) continue;
+		const score = scoreOf(key as CapabilityKey);
+		if (score === undefined) continue;
+		weighted += w * (score - reference);
+		totalWeight += w;
+	}
+	if (!totalWeight) return 0;
+	const blend = typeof config.capabilityBlend === "number" && Number.isFinite(config.capabilityBlend) && config.capabilityBlend >= 0
+		? config.capabilityBlend : CAPABILITY_BLEND;
+	const delta = blend * (weighted / totalWeight);
+	return Math.max(-CAPABILITY_DELTA_CAP, Math.min(CAPABILITY_DELTA_CAP, delta));
+}
+
 function evaluateCandidate(
 	item: DiscoveredModel,
 	effort: EffortLevel,
@@ -62,7 +114,10 @@ function evaluateCandidate(
 	const isSameModel = item.key === currentModelKey;
 	const override = config.modelOverrides[item.key]?.intelligence?.[effort];
 	const explicit = typeof override === "number" && Number.isFinite(override) && override >= 0;
-	const intelligence = explicit ? override : item.intelligence;
+	const baseIntelligence = explicit ? override : item.intelligence;
+	// Explicit per-effort overrides stay authoritative; AA scores only adjust the OMP baseline.
+	const delta = explicit ? 0 : capabilityDelta(item, classification.domain ?? domainForKind(classification.kind), config);
+	const intelligence = baseIntelligence + delta;
 
 	// 1. Cold re-prefill tokens & latency incurred only when switching away from the active model.
 	const estimatedPrefillTokens = isSameModel ? 0 : Math.max(0, contextTokens);
@@ -169,7 +224,9 @@ function evaluateCandidate(
 		requiredIntelligence,
 		isSameModel,
 		intelligence,
-		intelligenceSource: explicit ? "override" : item.intelligenceSource,
+		baseIntelligence,
+		capabilityDelta: delta,
+		intelligenceSource: explicit ? "override" : delta !== 0 ? "aa" : item.intelligenceSource,
 		successPrior,
 		failurePenalty,
 		estimatedPrefillTokens,
@@ -213,10 +270,13 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 
 	const minIntelligence = DIFFICULTY_MIN_INTELLIGENCE[classification.difficulty];
 	const requiredWindow = Math.max(8192, contextTokens + classification.expectedOutputTokens);
-	const pool = catalog.filter(({ model, quotaExhausted }) =>
-		!quotaExhausted && model.contextWindow >= requiredWindow && (!input.requiresImages || model.input?.includes("image")),
+	const allowed = config.sceneModels?.[classification.domain ?? domainForKind(classification.kind)];
+	const pool = catalog.filter(({ model, key, quotaExhausted }) =>
+		(!allowed || allowed.includes(key)) && !quotaExhausted && model.contextWindow >= requiredWindow &&
+		(!input.requiresImages || model.input?.includes("image")),
 	);
 
+	const holdingFollowUp = classification.continued && classification.holdCurrent;
 	const allCandidates: CandidateEvaluation[] = [];
 	for (const item of pool) {
 		// Quota that would otherwise expire unused buys one difficulty level more on that provider.
@@ -227,7 +287,7 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 		let efforts: readonly EffortLevel[];
 		if (!item.model.reasoning) {
 			efforts = ["low"];
-		} else if (item.isFree) {
+		} else if (item.isFree && !(holdingFollowUp && item.key === input.currentModelKey)) {
 			// Clamp target freeModelEffort to the highest effort this model actually supports.
 			const targetIdx = EFFORT_LEVELS.indexOf(config.freeModelEffort);
 			const bestFreeEffort =
@@ -295,10 +355,18 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 
 	let keptCache = chosen.isSameModel;
 
-	// An easy aside inside a hard task keeps the current model and effort.
-	const held = classification.holdCurrent && !currentUnhealthy
-		? available.filter((c) => c.isSameModel).sort((a, b) => a.totalScore - b.totalScore)[0]
-		: undefined;
+	// Compare efforts on the incumbent before applying the free-model preference.
+	let held: CandidateEvaluation | undefined;
+	if (!currentUnhealthy && (input.stableScene || classification.holdCurrent)) {
+		for (const candidate of available) {
+			if (!candidate.isSameModel || (input.stableScene && !qualifies(candidate))) continue;
+			if (holdingFollowUp && candidate.effort === input.currentEffort) {
+				held = candidate;
+				break;
+			}
+			if (!held || candidate.totalScore < held.totalScore) held = candidate;
+		}
+	}
 	if (held) {
 		chosen = held;
 		keptCache = true;

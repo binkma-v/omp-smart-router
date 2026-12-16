@@ -62,6 +62,7 @@ export function routeRecord(
 			d: c.difficulty,
 			taskD: c.taskDifficulty,
 			kind: c.kind,
+			domain: c.domain,
 			phase: c.phase,
 			source: c.source,
 			ms: c.classifierMs,

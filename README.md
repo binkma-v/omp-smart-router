@@ -67,12 +67,22 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 | :--- | :--- |
 | `/router` | Status, free models, quotas, last decision |
 | `/router models` | Candidates with intelligence, tok/s and quota pressure |
+| `/router scene [auto\|writing\|research\|science\|math\|code\|agentic\|general]` | Show or select the session scene without pinning a model |
+| `/router aa` | Refresh Artificial Analysis scores and report coverage |
 | `/router quota` | Refresh 5h / 7d / monthly usage |
 | `/router dryrun <prompt>` | Where a prompt would go, without sending it |
 | `/router log [days]` | Summary of recent decisions |
 | `/router scan` | Refresh models and quotas; switch an unavailable active model when idle and unpinned |
 | `/router pin` · `unpin` | Lock the model for this session |
 | `/router on` · `off` | Turn routing on or off |
+
+Both scene detection and model choice default to automatic. Two consecutive predictions of another specific scene change the active scene. For hard tasks and long contexts, a healthy model that still qualifies stays put. A manual model change suspends routing for this session on the next input or router command. `/router on` resumes; explicit `/router off` is global.
+
+Short additions to a hard task that is still running or waiting for clarification keep its routing budget. An explicit new task is rated separately. Use OMP’s `/btw` for unrelated questions you want to keep out of the main conversation.
+
+Set `sceneModels` to restrict router choices, e.g. `"sceneModels": {"writing": ["anthropic/claude-opus-5-5", "antigravity-cli/gemini-4-neon"]}`. This is not access control: an empty pool leaves the main model unchanged with a warning and blocks subagent dispatch.
+
+Set `AA_API_KEY` or `aa.apiKey` for daily background refreshes. The router supplements missing API dimensions with relative coding, agentic and science ranks from [AA public benchmarks](https://artificialanalysis.ai/leaderboards/models), matching exact variant IDs. These are not official indices. Writing uses legal, strategy and general scores as proxies. No local quality evaluations run.
 
 ## ⚙️ Configuration
 

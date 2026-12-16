@@ -3,6 +3,46 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 export type Difficulty = 1 | 2 | 3 | 4 | 5;
 export type TaskKind = "qa" | "code" | "research" | "debug" | "refactor";
+
+/** What kind of work the turn is, orthogonal to TaskKind: picks which external scores apply. */
+export const TASK_DOMAINS = ["general", "code", "agentic", "writing", "research", "science", "math"] as const;
+export type TaskDomain = typeof TASK_DOMAINS[number];
+
+/**
+ * External (Artificial Analysis) capability dimensions, on AA's own index scales:
+ * the headline Intelligence/Coding/Agentic indices plus AA's six Capability Indexes.
+ * "writing" has no AA leaderboard; when absent it falls back to legal/strategy/general.
+ */
+export type CapabilityKey =
+	| "general" | "coding" | "agentic"
+	| "finance" | "strategy" | "legal" | "healthcare" | "engineering" | "economics" | "multilingual"
+	| "writing" | "science";
+
+export const CAPABILITY_KEYS: readonly CapabilityKey[] =
+	["general", "coding", "agentic", "finance", "strategy", "legal", "healthcare", "engineering", "economics", "multilingual", "writing", "science"];
+
+/** Default task -> AA-dimension weights. Overridable via RouterConfig.taskProfiles. */
+export const DEFAULT_TASK_PROFILES: Record<TaskDomain, Partial<Record<CapabilityKey, number>>> = {
+	general: { general: 1 },
+	code: { coding: 0.4, agentic: 0.2, engineering: 0.25, general: 0.15 },
+	writing: { writing: 0.3, legal: 0.25, strategy: 0.2, general: 0.25 },
+	agentic: { agentic: 0.7, strategy: 0.1, general: 0.2 },
+	research: { science: 0.45, engineering: 0.2, strategy: 0.1, economics: 0.05, general: 0.2 },
+	science: { science: 0.75, general: 0.25 },
+	math: { science: 0.4, engineering: 0.2, general: 0.4 },
+};
+
+/** Fraction of an AA relative-strength delta (AA points) applied on the OMP int scale. */
+export const CAPABILITY_BLEND = 0.35;
+/** Hard cap on the total AA-blend adjustment, in OMP int points. */
+export const CAPABILITY_DELTA_CAP = 12;
+
+/** Domain implied by a task kind when the classifier did not report one. */
+export function domainForKind(kind: TaskKind): TaskDomain {
+	if (kind === "code" || kind === "debug" || kind === "refactor") return "code";
+	if (kind === "research") return "research";
+	return "general";
+}
 export type OutputScale = "s" | "m" | "l";
 export type ModelTier = "free" | "fast" | "balanced" | "frontier";
 
@@ -91,6 +131,8 @@ export interface Classification {
 	uncertain?: boolean;
 	difficulty: Difficulty;
 	kind: TaskKind;
+	/** Work domain for external-score routing; optional for older classifications. */
+	domain?: TaskDomain;
 	outputScale: OutputScale;
 	expectedOutputTokens: number;
 	classifierMs: number;
@@ -187,6 +229,8 @@ export interface QuotaSnapshot {
 export interface DiscoveredModel {
 	intelligence: number;
 	intelligenceSource: "omp" | "estimate";
+	/** Manual capabilities or the matched AA snapshot. */
+	capabilities?: Partial<Record<CapabilityKey, number>>;
 	key: string; // `${provider}/${id}`
 	model: Model<Api>;
 	isFree: boolean;
@@ -225,6 +269,14 @@ export type TelemetryStore = Record<string, TelemetryEntry>;
 
 export interface ModelOverride {
 	intelligence?: Partial<Record<EffortLevel, number>>;
+	/**
+	 * External benchmark scores (Artificial Analysis indices: general/intelligence,
+	 * coding, agentic, the six Capability Indexes; writing has no AA board).
+	 * Applied as a capped delta vs the model's own "general" score, scaled by
+	 * CAPABILITY_BLEND; ignored when the task profile's dimensions are all absent.
+	 * Takes precedence over the auto-fetched AA snapshot for this model.
+	 */
+	capabilities?: Partial<Record<CapabilityKey, number>>;
 	baseTps?: number;
 	quotaWeight?: number;
 	/** Selection weight for a healthy, qualifying free model (default: 1; higher is preferred). */
@@ -340,15 +392,47 @@ export interface RouterConfig {
 	midTaskEscalation: MidTaskEscalationConfig;
 	/** Context pruning & far-history summarization settings for Antigravity CLI's 150KB ACP replay cap. */
 	antigravityReplay: AntigravityReplayConfig;
+	/** Task domain -> AA dimension weights. Missing domains/dimensions fall back to DEFAULT_TASK_PROFILES. */
+	taskProfiles?: Partial<Record<TaskDomain, Partial<Record<CapabilityKey, number>>>>;
+	/** Scale for AA relative-strength deltas on the OMP int scale (default: CAPABILITY_BLEND). */
+	capabilityBlend?: number;
+	/**
+	 * Automatic AA score fetching. The API key comes from here or $AA_API_KEY (free at
+	 * artificialanalysis.ai); without a key the router simply never fetches.
+	 */
+	aa?: {
+		apiKey?: string;
+		/** Refresh interval for the AA snapshot (ms, default: 24h). */
+		refreshIntervalMs?: number;
+	};
+	/** Restrict automatic model choices in a scene to exact provider/id keys. */
+	sceneModels?: Partial<Record<TaskDomain, string[]>>;
 	/** Per-model manual overrides keyed by `${provider}/${id}`. */
-
-
-
 	modelOverrides: Record<string, ModelOverride>;
 }
 
+/** One model's AA scores as fetched from the AA API, keyed by AA slug in the snapshot. */
+export interface AaModelEntry {
+	id?: string;
+	name?: string;
+	/** Dimensions calibrated from the public leaderboard rather than supplied by the API. */
+	derived?: CapabilityKey[];
+	capabilities: Partial<Record<CapabilityKey, number>>;
+}
+
+/** Cached AA leaderboard snapshot (smart-router-aa.json). */
+export interface AaSnapshot {
+	fetchedAt: number;
+	webMatches?: number;
+	models: Record<string, AaModelEntry>;
+}
+
 export interface CandidateEvaluation {
-	intelligenceSource: "omp" | "estimate" | "override";
+	intelligenceSource: "omp" | "estimate" | "override" | "aa";
+	/** OMP int (or explicit override) before the AA capability blend. */
+	baseIntelligence: number;
+	/** AA-blend adjustment actually applied to intelligence (0 when none). */
+	capabilityDelta: number;
 	successPrior: number;
 	failurePenalty: number;
 	modelKey: string;

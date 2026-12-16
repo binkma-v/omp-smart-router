@@ -137,10 +137,31 @@ test("an easy aside during a hard task holds the model, and 继续 returns to th
 	tasks.push({ sessionId: "current", leafId: "3", classification: aside });
 	const later = context("设计调度器", "方案如下", "SMTP 是啥", "邮件协议");
 	const resume = await classifyPrompt("继续", false, catalog, DEFAULT_CONFIG, later, tasks);
-	expect(resume).toMatchObject({ difficulty: 4, continued: true, holdCurrent: false });
+	expect(resume).toMatchObject({ difficulty: 4, continued: true, holdCurrent: true });
 	answer = '{"d":1,"k":"qa","phase":"analysis","follow":false}';
 	const unrelated = await classifyPrompt("SMTP 是啥", false, catalog, DEFAULT_CONFIG, context("看板改成浅色", "已修改"));
 	expect(unrelated.holdCurrent).toBe(false);
+});
+
+test("a short answer or correction preserves the unfinished hard task despite a low independent rating", async () => {
+	const ctx = context("Reconcile conflicting results and revise the paper", "Which section should I revise first?");
+	const hard = {
+		...classifyHeuristic("revise the paper", false),
+		difficulty: 5 as const, kind: "research" as const, domain: "writing" as const, goal: "reconcile results",
+	};
+	const previous = [{ sessionId: "current", leafId: "1", classification: hard }];
+	answer = '{"d":2,"k":"code","dom":"code","phase":"execution","follow":false,"execution":0.9}';
+	const reply = await classifyPrompt("只改第二节", false, catalog, DEFAULT_CONFIG, ctx, previous);
+	expect(reply).toMatchObject({
+		difficulty: 5, domain: "writing", goal: "reconcile results", continued: true, holdCurrent: true, stepDown: false,
+	});
+	const afterReply = context("Reconcile conflicting results and revise the paper", "Which section should I revise first?",
+		"只改第二节", "I revised that section.");
+	previous.push({ sessionId: "current", leafId: "3", classification: reply });
+	expect(await classifyPrompt("补充：不要动实验数据", false, [], DEFAULT_CONFIG, afterReply, previous))
+		.toMatchObject({ difficulty: 5, domain: "writing", continued: true, holdCurrent: true });
+	expect(await classifyPrompt("新任务：改一下看板颜色", false, catalog, DEFAULT_CONFIG, ctx, previous))
+		.toMatchObject({ difficulty: 2, domain: "code", continued: false, holdCurrent: false });
 });
 
 test("a new low-difficulty implementation becomes the continuation target after a d5 task", async () => {
@@ -169,6 +190,12 @@ test("a failed judge call never rates real work below d3, and reports the failur
 	expect(rating.judgeAttempt).toMatchObject({ model: catalog[0]!.key, ok: false, reason: "no JSON" });
 	expect((await classifyPrompt("谢谢", false, catalog, DEFAULT_CONFIG, context())).difficulty).toBe(1);
 	expect((await classifyPrompt("把这个函数改成异步的", false, [], DEFAULT_CONFIG, context())).difficulty).toBe(3);
+});
+
+test("heuristic domain follows the deliverable: paper polishing is writing, bug fixing is code", () => {
+	expect(classifyHeuristic("帮我润色这篇论文的摘要，去掉AI味", false).domain).toBe("writing");
+	expect(classifyHeuristic("修复这个函数的 bug 并跑测试", false).domain).toBe("code");
+	expect(classifyHeuristic("今天天气怎么样", false).domain).toBe("general");
 });
 
 test("sends the rating instructions in the user message, since some gateways drop system prompts", async () => {
