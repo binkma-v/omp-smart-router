@@ -135,6 +135,65 @@ export async function fetchAaSnapshot(
 	return snapshot;
 }
 
+const CAPABILITY_KEYS = new Set<string>([
+	...Object.values(FIELD_MAP),
+	"writing",
+	"science",
+]);
+
+/**
+ * Fetch a pre-built AaSnapshot JSON from a trusted shared URL (e.g. a Tailscale/LAN mirror).
+ * Stamps `fetchedAt` with local receive time so worker nodes respect `refreshIntervalMs`
+ * even if the upstream mirror's own refresh is temporarily stale.
+ */
+export async function fetchAaSnapshotFromUrl(
+	url: string,
+	fetchFn: FetchFn = fetch,
+	now = Date.now(),
+): Promise<AaSnapshot> {
+	const res = await fetchFn(url, { signal: AbortSignal.timeout(10_000), redirect: "error" });
+	if (!res.ok) throw Object.assign(new Error(`AA snapshot HTTP ${res.status}`), { status: res.status });
+	const raw: unknown = await res.json();
+	if (!raw || typeof raw !== "object" || !("models" in raw)) {
+		throw new Error("Invalid AA snapshot payload");
+	}
+	const rawModels = (raw as { models?: unknown }).models;
+	if (!rawModels || typeof rawModels !== "object" || Array.isArray(rawModels)) {
+		throw new Error("Invalid AA snapshot models");
+	}
+	const models: Record<string, AaModelEntry> = Object.create(null);
+	let derivedCount = 0;
+	for (const [slug, value] of Object.entries(rawModels as Record<string, unknown>)) {
+		if (!slug || !value || typeof value !== "object") continue;
+		const rec = value as Record<string, unknown>;
+		const rawCaps = rec.capabilities;
+		if (!rawCaps || typeof rawCaps !== "object" || Array.isArray(rawCaps)) continue;
+		const capabilities: Partial<Record<CapabilityKey, number>> = {};
+		for (const [k, v] of Object.entries(rawCaps as Record<string, unknown>)) {
+			if (CAPABILITY_KEYS.has(k) && typeof v === "number" && Number.isFinite(v) && v >= 0) {
+				capabilities[k as CapabilityKey] = v;
+			}
+		}
+		if (!Object.keys(capabilities).length) continue;
+		const derived = Array.isArray(rec.derived)
+			? rec.derived.filter((d): d is CapabilityKey => typeof d === "string" && CAPABILITY_KEYS.has(d))
+			: undefined;
+		if (derived?.length) derivedCount++;
+		models[slug] = {
+			id: typeof rec.id === "string" ? rec.id : undefined,
+			name: typeof rec.name === "string" ? rec.name : undefined,
+			capabilities,
+			...(derived?.length ? { derived } : {}),
+		};
+	}
+	if (!Object.keys(models).length) throw new Error("AA snapshot contained no valid models");
+	const rawWebMatches = (raw as { webMatches?: unknown }).webMatches;
+	const webMatches = typeof rawWebMatches === "number" && Number.isInteger(rawWebMatches) && rawWebMatches >= 0
+		? rawWebMatches
+		: derivedCount;
+	return { fetchedAt: now, models, webMatches };
+}
+
 /** Lowercase, unify dot/underscore/space separators, drop anything else. */
 export function normalizeModelId(value: string): string {
 	return value

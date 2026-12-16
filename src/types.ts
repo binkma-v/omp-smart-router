@@ -397,11 +397,14 @@ export interface RouterConfig {
 	/** Scale for AA relative-strength deltas on the OMP int scale (default: CAPABILITY_BLEND). */
 	capabilityBlend?: number;
 	/**
-	 * Automatic AA score fetching. The API key comes from here or $AA_API_KEY (free at
-	 * artificialanalysis.ai); without a key the router simply never fetches.
+	 * Automatic AA score fetching. Either set `snapshotUrl` / $AA_SNAPSHOT_URL to pull a shared
+	 * pre-fetched AaSnapshot JSON (takes precedence, no API key needed), or set `apiKey` / $AA_API_KEY
+	 * (free at artificialanalysis.ai). Without either, the router never fetches.
 	 */
 	aa?: {
 		apiKey?: string;
+		/** Shared URL serving a pre-fetched AaSnapshot JSON (takes precedence over apiKey). */
+		snapshotUrl?: string;
 		/** Refresh interval for the AA snapshot (ms, default: 24h). */
 		refreshIntervalMs?: number;
 	};

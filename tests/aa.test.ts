@@ -3,9 +3,11 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import {
 	buildAaIndex,
 	fetchAaSnapshot,
+	fetchAaSnapshotFromUrl,
 	matchAaCapabilities,
 	parseAaPage,
 } from "../src/aa.ts";
+import { createMirrorHandler, parseBind } from "../src/aa-mirror.ts";
 import { scanAvailableModels } from "../src/catalog.ts";
 import { DEFAULT_CONFIG } from "../src/storage.ts";
 import type { AaSnapshot } from "../src/types.ts";
@@ -155,5 +157,82 @@ describe("AA snapshot fetch and matching", () => {
 		expect(fromManual[0]!.capabilities).toEqual({ general: 1 });
 		const bare = scanAvailableModels([model], DEFAULT_CONFIG, {});
 		expect(bare[0]!.capabilities).toBeUndefined();
+	});
+
+	test("fetchAaSnapshotFromUrl validates and imports a shared snapshot without credentials", async () => {
+		const seen: Array<{ url: string; headers?: Record<string, string> }> = [];
+		const fakeFetch = async (url: string, init?: { headers?: Record<string, string> }) => {
+			seen.push({ url, headers: init?.headers });
+			return {
+				ok: true,
+				status: 200,
+				json: async () => ({
+					fetchedAt: 999,
+					webMatches: 1,
+					models: {
+						"claude-opus-5-5": {
+							id: "v-1",
+							name: "Claude Opus 5.5",
+							capabilities: { general: 55, coding: 62, science: 58, ignored: 99, bad: -1 },
+							derived: ["science", "not-a-key"],
+						},
+						"empty-model": { capabilities: {} },
+					},
+				}),
+			};
+		};
+		const snap = await fetchAaSnapshotFromUrl("http://100.99.163.49:4001/smart-router-aa.json", fakeFetch as never, 5678);
+		expect(seen).toEqual([{ url: "http://100.99.163.49:4001/smart-router-aa.json", headers: undefined }]);
+		expect(snap.fetchedAt).toBe(5678);
+		expect(snap.webMatches).toBe(1);
+		expect(Object.keys(snap.models)).toEqual(["claude-opus-5-5"]);
+		expect(snap.models["claude-opus-5-5"]).toEqual({
+			id: "v-1",
+			name: "Claude Opus 5.5",
+			capabilities: { general: 55, coding: 62, science: 58 },
+			derived: ["science"],
+		});
+		await expect(fetchAaSnapshotFromUrl("http://bad/snap.json", (async () => ({ ok: false, status: 503, json: async () => ({}) })) as never))
+			.rejects.toThrow("AA snapshot HTTP 503");
+		await expect(fetchAaSnapshotFromUrl("http://bad/snap.json", (async () => ({ ok: true, status: 200, json: async () => ({ models: {} }) })) as never))
+			.rejects.toThrow("AA snapshot contained no valid models");
+	});
+
+	test("aa-mirror handler serves snapshot + health, enforces GET/HEAD, and round-trips into fetchAaSnapshotFromUrl", async () => {
+		expect(parseBind("100.99.163.49:4001")).toEqual({ hostname: "100.99.163.49", port: 4001 });
+		expect(parseBind("[::1]:4001")).toEqual({ hostname: "::1", port: 4001 });
+		expect(() => parseBind("bad")).toThrow();
+
+		let snap: AaSnapshot = { fetchedAt: 0, models: {} };
+		const handler = createMirrorHandler({ getSnapshot: () => snap });
+
+		expect((await handler(new Request("http://mirror/smart-router-aa.json", { method: "POST" }))).status).toBe(405);
+		expect((await handler(new Request("http://mirror/other"))).status).toBe(404);
+		expect((await handler(new Request("http://mirror/smart-router-aa.json"))).status).toBe(503);
+
+		snap = {
+			fetchedAt: 1000,
+			webMatches: 1,
+			models: {
+				"claude-opus-5-5": {
+					id: "v-1",
+					name: "Claude Opus 5.5",
+					capabilities: { general: 55, coding: 62 },
+					derived: ["coding"],
+				},
+			},
+		};
+		const health = await handler(new Request("http://mirror/health"));
+		expect(health.status).toBe(200);
+		expect(await health.json()).toEqual({ ok: true, models: 1, webMatches: 1, fetchedAt: 1000 });
+
+		const imported = await fetchAaSnapshotFromUrl(
+			"http://mirror/smart-router-aa.json",
+			(async (url: string) => handler(new Request(url))) as never,
+			2000,
+		);
+		expect(imported.fetchedAt).toBe(2000);
+		expect(imported.webMatches).toBe(1);
+		expect(imported.models["claude-opus-5-5"]!.capabilities).toEqual({ general: 55, coding: 62 });
 	});
 });

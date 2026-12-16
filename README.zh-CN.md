@@ -124,7 +124,7 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 
 以 OMP 综合智力分为基线，按场景参考模型相对自身综合分的强项。API 提供综合分和六项能力指数。缺少分项时，按同一模型版本 ID 合并 [AA 公开榜单](https://artificialanalysis.ai/leaderboards/models) 的原始评测，按各项排名合成 coding、agentic、science 相对分，**不是 AA 官方指数**。网页不可用时只用 API，不做本地模型评测。代码场景也参考工程，科研参考科学和工程；写作用法律、策略和综合分作近似，不代表真实论文写作评分。手填 `capabilities` 优先于自动数据，分档 `intelligence` 覆盖优先于两者。
 
-**自动从 AA 拉取（推荐）**：在 artificialanalysis.ai 拿免费 key，设环境变量 `AA_API_KEY` 或写 `"aa": { "apiKey": "…" }`。router 会分页拉取 `/api/v2/language/models/free` 并把快照缓存在 `smart-router-aa.json`（默认每 24 小时后台刷新，失败不影响路由），按 slug/名称规范化后精确匹配本地模型 id（代号模型对不上就是对不上，不做模糊猜测）。`/router aa` 手动立即刷新并回报匹配数。手动填分仍保留：
+**自动从 AA 拉取（推荐）**：在 artificialanalysis.ai 拿免费 key，设环境变量 `AA_API_KEY` 或写 `"aa": { "apiKey": "…" }`；多机共享时可只在一台机器拉取，其余节点设 `AA_SNAPSHOT_URL` 或 `"aa": { "snapshotUrl": "http://…/smart-router-aa.json" }` 直接拉取缓存快照，无需分发 key。router 会分页拉取 `/api/v2/language/models/free` 并把快照缓存在 `smart-router-aa.json`（默认每 24 小时后台刷新，失败不影响路由），按 slug/名称规范化后精确匹配本地模型 id（代号模型对不上就是对不上，不做模糊猜测）。`/router aa` 手动立即刷新并回报匹配数。手动填分仍保留：
 
 ```json
 {

@@ -20,7 +20,7 @@ import {
 	routeRecord,
 } from "./decisions.ts";
 import { ALLOWANCE_PROVIDER, ALLOWANCE_TTL_MS, fetchGoAllowances } from "./allowance.ts";
-import { AA_REFRESH_MS, buildAaIndex, fetchAaSnapshot, matchAaCapabilities } from "./aa.ts";
+import { AA_REFRESH_MS, buildAaIndex, fetchAaSnapshot, fetchAaSnapshotFromUrl, matchAaCapabilities } from "./aa.ts";
 import { computeProviderQuotaState, fetchQuotaSnapshot, formatQuotaReport, trackQuotaUsage } from "./quota.ts";
 import { chooseRoute, evaluateMidTaskEscalation, type RouteInput } from "./scorer.ts";
 import {
@@ -279,15 +279,17 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	};
 
 	const aaApiKey = () => config.aa?.apiKey ?? process.env.AA_API_KEY;
+	const aaSnapshotUrl = () => config.aa?.snapshotUrl?.trim() || process.env.AA_SNAPSHOT_URL?.trim();
 
 	const triggerAaRefresh = (force = false): Promise<boolean> | undefined => {
+		const snapshotUrl = aaSnapshotUrl();
 		const apiKey = aaApiKey();
-		if (!apiKey) return;
+		if (!snapshotUrl && !apiKey) return;
 		const now = Date.now();
 		if (!force && (now < nextAaAttempt || (aaSnapshot.webMatches !== undefined &&
 			now - aaSnapshot.fetchedAt < (config.aa?.refreshIntervalMs ?? AA_REFRESH_MS)))) return;
 		if (aaRefreshInFlight) return aaRefreshInFlight;
-		aaRefreshInFlight = fetchAaSnapshot(apiKey)
+		aaRefreshInFlight = (snapshotUrl ? fetchAaSnapshotFromUrl(snapshotUrl) : fetchAaSnapshot(apiKey!))
 			.then((next) => {
 				aaSnapshot = next;
 				saveAaSnapshot(next);
@@ -1014,8 +1016,8 @@ export default function smartRouter(pi: ExtensionAPI): void {
 
 			if (cmd === "aa") {
 				config = loadConfig();
-				if (!aaApiKey()) {
-					ctx.ui.notify("No AA API key: set AA_API_KEY or aa.apiKey in smart-router.json (free key at artificialanalysis.ai).", "warning");
+				if (!aaSnapshotUrl() && !aaApiKey()) {
+					ctx.ui.notify("No AA source configured: set aa.snapshotUrl / AA_SNAPSHOT_URL, or set AA_API_KEY / aa.apiKey in smart-router.json.", "warning");
 					return;
 				}
 				const refreshed = await triggerAaRefresh(true);

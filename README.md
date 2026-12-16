@@ -82,7 +82,7 @@ Short additions to a hard task that is still running or waiting for clarificatio
 
 Set `sceneModels` to restrict router choices, e.g. `"sceneModels": {"writing": ["anthropic/claude-opus-5-5", "antigravity-cli/gemini-4-neon"]}`. This is not access control: an empty pool leaves the main model unchanged with a warning and blocks subagent dispatch.
 
-Set `AA_API_KEY` or `aa.apiKey` for daily background refreshes. The router supplements missing API dimensions with relative coding, agentic and science ranks from [AA public benchmarks](https://artificialanalysis.ai/leaderboards/models), matching exact variant IDs. These are not official indices. Writing uses legal, strategy and general scores as proxies. No local quality evaluations run.
+Set `AA_API_KEY` or `aa.apiKey` for daily background refreshes (or point worker nodes at a shared mirror via `AA_SNAPSHOT_URL` / `aa.snapshotUrl`). The router supplements missing API dimensions with relative coding, agentic and science ranks from [AA public benchmarks](https://artificialanalysis.ai/leaderboards/models), matching exact variant IDs. These are not official indices. Writing uses legal, strategy and general scores as proxies. No local quality evaluations run.
 
 ## ⚙️ Configuration
 
