@@ -1,45 +1,94 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="230" viewBox="0 0 880 230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="272" viewBox="0 0 880 272" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#14112b"/>
-      <stop offset="1" stop-color="#1f2a44"/>
+      <stop offset="0" stop-color="#0f1024"/>
+      <stop offset="0.55" stop-color="#171b36"/>
+      <stop offset="1" stop-color="#1b2847"/>
     </linearGradient>
-    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M0,0 L10,5 L0,10 z" fill="#8b93b8"/>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7c5cff"/>
+      <stop offset="0.5" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="resultCard" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4c35a8"/>
+      <stop offset="1" stop-color="#322770"/>
+    </linearGradient>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,1 L9,5 L0,9 z" fill="#7c8bb5"/>
     </marker>
   </defs>
-  <rect width="880" height="230" rx="18" fill="url(#bg)"/>
-  <text x="40" y="58" font-size="30" font-weight="700" fill="#ffffff">omp-smart-router</text>
-  <text x="40" y="86" font-size="15" fill="#b9c0dc">the right model and thinking effort for every prompt</text>
 
-  <!-- prompt -->
-  <rect x="40" y="122" width="104" height="60" rx="12" fill="#2b3557" stroke="#4b5683"/>
-  <text x="92" y="149" font-size="14" fill="#e6e9f5" text-anchor="middle">prompt</text>
-  <text x="92" y="168" font-size="11" fill="#8b93b8" text-anchor="middle">judge rates it</text>
-  <line x1="150" y1="152" x2="182" y2="152" stroke="#8b93b8" stroke-width="2" marker-end="url(#arr)"/>
+  <!-- outer frame -->
+  <rect width="880" height="272" rx="18" fill="url(#bg)"/>
+  <rect x="0.75" y="0.75" width="878.5" height="270.5" rx="17.25" fill="none" stroke="#2d375c" stroke-width="1.5"/>
+  <rect x="36" y="0" width="220" height="3" rx="1.5" fill="url(#accent)"/>
 
-  <!-- difficulty pills -->
-  <g font-size="14" font-weight="600" text-anchor="middle">
-    <rect x="190" y="130" width="62" height="44" rx="22" fill="#1f9d63"/><text x="221" y="157" fill="#fff">d1</text>
-    <rect x="260" y="130" width="62" height="44" rx="22" fill="#4caf50"/><text x="291" y="157" fill="#fff">d2</text>
-    <rect x="330" y="130" width="62" height="44" rx="22" fill="#d4a017"/><text x="361" y="157" fill="#fff">d3</text>
-    <rect x="400" y="130" width="62" height="44" rx="22" fill="#e0662f"/><text x="431" y="157" fill="#fff">d4</text>
-    <rect x="470" y="130" width="62" height="44" rx="22" fill="#9b4dca"/><text x="501" y="157" fill="#fff">d5</text>
+  <!-- header -->
+  <text x="36" y="48" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#f8fafc">omp-smart-router</text>
+  <text x="36" y="72" font-size="14" fill="#9fb0d6">difficulty, scene, quota &amp; KV-cache aware model routing for omp</text>
+
+  <!-- top-right feature pills -->
+  <g font-size="11" font-weight="600" fill="#cbd5f5">
+    <rect x="524" y="32" width="76" height="24" rx="12" fill="#1e2747" stroke="#364473"/>
+    <text x="562" y="48" text-anchor="middle">7 scenes</text>
+
+    <rect x="608" y="32" width="114" height="24" rx="12" fill="#1e2747" stroke="#364473"/>
+    <text x="665" y="48" text-anchor="middle">AA benchmarks</text>
+
+    <rect x="730" y="32" width="114" height="24" rx="12" fill="#1e2747" stroke="#364473"/>
+    <text x="787" y="48" text-anchor="middle">5h / 7d pacing</text>
   </g>
-  <g font-size="10.5" fill="#8b93b8" text-anchor="middle">
-    <text x="221" y="194">trivial</text><text x="291" y="194">routine</text><text x="361" y="194">multi-step</text><text x="431" y="194">tradeoffs</text><text x="501" y="194">novel</text>
+
+  <!-- stage 1: prompt -->
+  <rect x="36" y="102" width="118" height="72" rx="12" fill="#1e2645" stroke="#3c4b7a"/>
+  <text x="95" y="128" font-size="13.5" font-weight="600" fill="#f1f5f9" text-anchor="middle">prompt</text>
+  <text x="95" y="147" font-size="11" fill="#94a3c8" text-anchor="middle">judge + session</text>
+  <text x="95" y="162" font-size="11" fill="#7c8bb5" text-anchor="middle">scene &amp; phase</text>
+  <line x1="158" y1="138" x2="184" y2="138" stroke="#7c8bb5" stroke-width="1.8" marker-end="url(#arr)"/>
+
+  <!-- stage 2: difficulty pills -->
+  <rect x="190" y="96" width="334" height="86" rx="12" fill="#161c36" stroke="#2d3963" stroke-dasharray="4 3"/>
+  <g font-size="13.5" font-weight="700" text-anchor="middle" fill="#ffffff">
+    <rect x="202" y="108" width="56" height="38" rx="19" fill="#16a36b"/><text x="230" y="132">d1</text>
+    <rect x="266" y="108" width="56" height="38" rx="19" fill="#3da34d"/><text x="294" y="132">d2</text>
+    <rect x="330" y="108" width="56" height="38" rx="19" fill="#ca9a1c"/><text x="358" y="132">d3</text>
+    <rect x="394" y="108" width="56" height="38" rx="19" fill="#df642b"/><text x="422" y="132">d4</text>
+    <rect x="458" y="108" width="56" height="38" rx="19" fill="#8b46d6"/><text x="486" y="132">d5</text>
   </g>
-  <line x1="540" y1="152" x2="572" y2="152" stroke="#8b93b8" stroke-width="2" marker-end="url(#arr)"/>
+  <g font-size="10.5" fill="#8f9ec2" text-anchor="middle">
+    <text x="230" y="164">trivial</text>
+    <text x="294" y="164">routine</text>
+    <text x="358" y="164">multi-step</text>
+    <text x="422" y="164">tradeoffs</text>
+    <text x="486" y="164">novel</text>
+  </g>
+  <line x1="528" y1="138" x2="554" y2="138" stroke="#7c8bb5" stroke-width="1.8" marker-end="url(#arr)"/>
 
-  <!-- scoring -->
-  <rect x="580" y="112" width="140" height="80" rx="12" fill="#2b3557" stroke="#4b5683"/>
-  <text x="650" y="134" font-size="13" fill="#e6e9f5" text-anchor="middle">score</text>
-  <text x="650" y="153" font-size="11" fill="#b9c0dc" text-anchor="middle">capability · latency</text>
-  <text x="650" y="170" font-size="11" fill="#b9c0dc" text-anchor="middle">KV cache · quota</text>
-  <line x1="726" y1="152" x2="752" y2="152" stroke="#8b93b8" stroke-width="2" marker-end="url(#arr)"/>
+  <!-- stage 3: scoring -->
+  <rect x="560" y="100" width="154" height="76" rx="12" fill="#1e2645" stroke="#3c4b7a"/>
+  <text x="637" y="123" font-size="13.5" font-weight="600" fill="#f1f5f9" text-anchor="middle">score</text>
+  <text x="637" y="143" font-size="11" fill="#b4c2e0" text-anchor="middle">AA domain · latency</text>
+  <text x="637" y="160" font-size="11" fill="#b4c2e0" text-anchor="middle">KV cache · quota</text>
+  <line x1="718" y1="138" x2="742" y2="138" stroke="#7c8bb5" stroke-width="1.8" marker-end="url(#arr)"/>
 
-  <!-- result -->
-  <rect x="760" y="122" width="96" height="60" rx="12" fill="#3d2f7a" stroke="#7d6bd6"/>
-  <text x="808" y="148" font-size="13" fill="#ffffff" text-anchor="middle">model</text>
-  <text x="808" y="167" font-size="13" fill="#ffffff" text-anchor="middle">+ effort</text>
+  <!-- stage 4: result -->
+  <rect x="748" y="102" width="96" height="72" rx="12" fill="url(#resultCard)" stroke="#8b7cf0"/>
+  <text x="796" y="133" font-size="13.5" font-weight="700" fill="#ffffff" text-anchor="middle">model</text>
+  <text x="796" y="153" font-size="13" font-weight="600" fill="#d8d0ff" text-anchor="middle">+ effort</text>
+
+  <!-- bottom terminal status bar preview -->
+  <rect x="36" y="206" width="808" height="40" rx="10" fill="#0b0d1d" stroke="#293357"/>
+  <circle cx="56" cy="226" r="4.5" fill="#34d399"/>
+  <text x="72" y="230" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#94a3c8">
+    <tspan fill="#7c8bb5">router:</tspan>
+    <tspan fill="#f59e0b" font-weight="600"> d4</tspan>
+    <tspan fill="#475569"> · </tspan>
+    <tspan fill="#38bdf8">auto/code/execution ↪</tspan>
+    <tspan fill="#475569"> · </tspan>
+    <tspan fill="#34d399">keep-cache</tspan>
+    <tspan fill="#475569"> · </tspan>
+    <tspan fill="#e2e8f0" font-weight="600">claude-opus-5-5:high</tspan>
+    <tspan fill="#a78bfa"> (frontier)</tspan>
+  </text>
 </svg>

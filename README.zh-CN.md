@@ -1,40 +1,105 @@
 <div align="center">
 
-<img src="assets/banner.svg" alt="omp-smart-router：请求 → 难度 d1–d5 → 打分 → 模型 + 思考强度" width="880">
+<img src="assets/banner.svg" alt="omp-smart-router：面向 omp 的难度、场景、额度与 KV 缓存感知自动路由器" width="880">
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![omp extension](https://img.shields.io/badge/omp-extension-6f42c1.svg)](https://github.com/can1357/oh-my-pi)
+<br/>
 
-[English](README.md) · 中文
+[![License: MIT](https://img.shields.io/badge/license-MIT-2563eb.svg?style=flat-square)](LICENSE)
+[![omp extension](https://img.shields.io/badge/omp-extension-7c3aed.svg?style=flat-square)](https://github.com/can1357/oh-my-pi)
+[![Runtime: Bun](https://img.shields.io/badge/runtime-Bun-0f172a.svg?style=flat-square)](https://bun.sh)
+
+[English](README.md) · **简体中文**
 
 </div>
 
-[omp](https://github.com/can1357/oh-my-pi) 的扩展，**为每条请求自动选择模型和思考强度（effort）**。它是为同时订了好几个 AI 套餐的人设计的：简单问题不浪费顶级模型的额度，难题不会落到能力不够的模型上，付了钱的额度也不会在重置前白白过期。
+[omp](https://github.com/can1357/oh-my-pi) 的智能路由扩展，**为每条请求自动选择最合适的模型与思考强度（effort）**。专为同时订阅了多个 AI 套餐的开发者设计：简单问题不浪费顶级模型额度，复杂推理不落到弱模型上，长对话 KV 缓存不被轻易打断，已付费的额度也不在重置前白白浪费。
 
-## ✨ 功能
+---
 
-| | |
-| :--- | :--- |
-| 🎯 **难度优先** | 判断模型给每条请求打 d1–d5，模型先要达到 OMP 智力分的门槛，才比较成本 |
-| 📊 **按套餐计价** | 订阅的 token 成本 = 额度权重 × 实时 5h/7d 压力；额度有富余时，自动升一档 |
-| ♻️ **保护 KV 缓存** | 在符合条件的候选模型之间考虑缓存收益；长上下文本身不排除免费模型 |
-| 🧩 **插队的小问题不换模型** | 难任务中间插一个简单问题，保持当前模型；简单的 subagent 用便宜模型 |
-| 🚀 **中途升级** | 工具反复报错、简单任务一直跑不完、上下文大幅增长时，重新评估一次 |
-| 🛡️ **故障切换** | 跳过被隔离的模型和额度耗尽的账号；切换当前模型，但不重发失败请求 |
-| 🆓 **免费和限免模型** | 每 10 分钟重新扫描，d1–d3 优先选健康、能力达标且装得下请求的免费模型；会拿数据训练的模型默认不用 |
-| 📝 **决策日志** | 每次路由、手动改动和结果都记在本地，`/router log` 查看汇总 |
+## ✨ 核心特性
+
+| | 特性 | 说明 |
+| :---: | :--- | :--- |
+| 🎯 | **难度优先** | 轻量判断模型为每条请求评定 `d1–d5`；候选模型必须先跨过智力门槛，再比较速度与成本 |
+| 🧭 | **会话级场景** | 支持 7 类工作场景（`general`、`code`、`agentic`、`writing`、`research`、`science`、`math`），自动识别或 `/router scene` 固定，与选模解耦 |
+| 📈 | **AA 多维榜单融合** | 结合 Artificial Analysis API 与公开榜单原始评测排名，按场景把各模型相对强项折算到有效智力分 |
+| 📊 | **实时套餐额度调度** | 订阅渠道按 `quotaWeight × 5h/7d 压力` 计价，OpenCode Go 结合月度消耗与峰谷倍率；额度充裕时自动升档 |
+| ♻️ | **KV 缓存与难任务保护** | 迟滞阈值防抖动；高难任务未完成时的短句补充自动保持原模型与思考档位，长会话优先保稳 |
+| 🚀 | **中途动态升级** | 连续工具报错、简单任务超轮数或上下文陡增时自动升级一次，状态栏同步保留难度与场景信息 |
+| 🛡️ | **故障切换与重放保护** | 自动跳过隔离模型与耗尽账号，为子任务附带跨渠道备选；自动裁剪/摘要超 150 KB 的 Antigravity ACP 重放 |
+| 🌐 | **多机共享 AA 快照** | 仅在一台网关机运行 `aa-mirror.ts`，其余节点配 `aa.snapshotUrl` 即可共享每日快照，无需分发 API key |
+| 🆓 | **免费 / 限免扫描** | 每 10 分钟扫描可用免费模型，`d1–d3` 优先路由至健康达标的免费模型；默认排除 `*-contributor` 训练模型 |
+
+---
 
 ## 🗺️ 路由一览
 
+### 难度分档
+
 | | 难度 | 最低智力分 | 最低 effort | 典型选择\* |
 | :---: | :--- | :---: | :---: | :--- |
-| 🟢 | **d1** 琐碎 | 15 | low | 免费模型 |
-| 🟢 | **d2** 常规 | 25 | low | 免费模型 |
-| 🟡 | **d3** 多个相互依赖的步骤 | 38 | medium | 优先达标的免费模型，否则选达标的付费模型 |
-| 🟠 | **d4** 需要权衡取舍 | 50 | high | 顶级模型（如 Gemini Neon · high） |
-| 🟣 | **d5** 原创性推理 | 58 | xhigh | 最强的顶级模型 |
+| 🟢 | **d1** 琐碎任务 | `15` | `low` | 达标的免费模型（默认 `max` effort） |
+| 🟢 | **d2** 常规任务 | `25` | `low` | 达标的免费模型（默认 `max` effort） |
+| 🟡 | **d3** 多步协作 | `38` | `medium` | 优先达标免费模型，否则选达标付费模型 |
+| 🟠 | **d4** 复杂权衡 | `50` | `high` | 顶级模型（如 Gemini Neon · `high`） |
+| 🟣 | **d5** 原创推理 | `58` | `xhigh` | 最强顶级模型 |
 
-<sub>\* 登录 Claude、ChatGPT/Codex、Google AI Pro、OpenCode Go 四个套餐后的模拟结果。实际选择还取决于额度、延迟和上下文长度。</sub>
+<sub>\* 基于同时登录 Claude、ChatGPT/Codex、Google AI Pro 与 OpenCode Go 的典型结果。实际决策还综合场景加权、实时额度、延迟与上下文长度。</sub>
+
+### 状态栏说明
+
+```text
+# 正常路由
+router: d4 · auto/code/execution ↪ · keep-cache · claude-opus-5-5:high (frontier)
+        │    │    │    │         │   │             └─ 当前模型:思考强度 (档位)
+        │    │    │    │         │   └─ 命中 KV 缓存保护 (ctx ≥ 16k)
+        │    │    │    │         └─ 续接上一任务
+        │    │    │    └─ 阶段 (analysis / design / execution / verification / wrapup)
+        │    │    └─ 当前场景域
+        │    └─ 场景模式 (auto/ 自动识别，manual/ 手动固定)
+        └─ 当前难度 (d1–d5)
+
+# 中途升级 / 故障恢复（完整保留难度与场景，不覆盖）
+router: d4 · manual/writing/analysis ↪ · escalated (tool_errors) · claude-opus-5-5:high (frontier)
+router: d3 · auto/code/analysis · recovered · claude-opus-5-5:medium (frontier)
+```
+
+---
+
+## 🧭 会话场景与交互控制
+
+场景选择与模型选择是**两个独立维度**，默认双自动：
+
+| 用户操作 | 场景选择 | 模型路由 |
+| :--- | :--- | :--- |
+| 默认（无额外操作） | AI 自动识别（`auto/<场景>`） | 自动选择 |
+| `/router scene writing` | 固定为 `manual/writing` | 仍自动选择（按 `writing` 权重打分） |
+| `/router scene auto` | 恢复 AI 自动识别 | 自动选择（未关闭/未锁定时） |
+| `/model` 手动切模型 | 保持当前场景 | 自动暂停本会话路由（`router: off · manual model`） |
+| `/router on` | 保持当前场景 | 恢复自动路由 |
+| `/router off` | — | 全局关闭路由 |
+
+- **场景防抖**：自动切换场景需连续两次识别为另一明确域，中途临时查代码或问细节不会打翻整个写作会话。
+- **高难任务稳定与短句保档**：高难或长上下文会话中，只要当前模型健康且达标就优先保持；难任务未结束时补发短句（如补充约束、纠偏）不会单独降档。纯题外问建议使用 omp 原生 `/btw`，不污染主对话历史。
+- **按场景限定模型池**：通过 `sceneModels` 为特定场景限定候选模型（如把 `writing` 限定在偏好写作的模型中）。它仅约束路由器选模，并非访问控制；池为空时主会话提示并保留原模型，子任务阻止派发。
+
+### 任务场景与 Artificial Analysis 评分维度
+
+路由器以 OMP 综合智力分为基线，将模型在各维度上**相对自身综合分的偏差**折算进有效智力（默认 `capabilityBlend: 0.35`，总调整封顶 `±12`）。
+
+| 场景 | 主要参考的 AA 维度与基准 |
+| :--- | :--- |
+| `general` | 综合智能指数（`general`） |
+| `code` | Coding（`FrontierCode 2.0`、`TerminalBench 4.1`）、Agentic、Engineering |
+| `agentic` | Agentic（`AutomationBench`、`AA Briefcase`、`TerminalBench 4.1`）、Strategy |
+| `writing` | 写作代理组合（`legal`、`strategy`、`general`——AA 暂无独立论文写作榜） |
+| `research` | Science、Engineering、Strategy、Economics |
+| `science` | Science（`Terminal-Bench Science`、`CritPt v2 Hard`、`HLE Diamond`） |
+| `math` | Science、Engineering、General |
+
+> 免费 AA API 缺失的 `coding`、`agentic`、`science` 分项，按**精确模型版本 ID** 合并 [AA 公开榜单](https://artificialanalysis.ai/leaderboards/models) 原始评测排名合成相对分——它们是路由内部相对强弱，**不是 AA 官方指数**。手填 `capabilities` 优先于自动数据，分档 `intelligence` 覆盖优先于两者；全程不在本地跑模型评测。
+
+---
 
 ## 🚀 快速开始
 
@@ -43,54 +108,55 @@ omp plugin marketplace add binkma-v/omp-smart-router
 omp plugin install omp-smart-router@binkma-v
 ```
 
-重启 omp，输入 `/router` 查看状态。路由器会自动使用你已登录的 provider。
+重启 `omp`，执行 `/router` 即可看到状态——路由器会自动接入已登录的全部 provider。
 
 <details>
-<summary>其他安装方式</summary>
+<summary>其他安装与升级方式</summary>
 
 ```bash
-# 作为普通扩展（每次启动自动加载，omp update 不会删除）
+# 作为普通扩展安装（每次启动自动加载，`omp update` 不会清除）
 git clone https://github.com/binkma-v/omp-smart-router.git ~/.omp/agent/extensions/smart-router
 
-# 只在本次会话试用
+# 仅本次会话试用
 omp -e ./omp-smart-router/src/index.ts
 
-# 升级插件
+# 升级市场插件
 omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@binkma-v
 ```
 
 </details>
 
+---
+
 ## ⌨️ 命令
 
-| 命令 | |
+| 命令 | 作用 |
 | :--- | :--- |
-| `/router` | 状态、免费模型、额度、上一次决策 |
-| `/router models` | 候选模型的智力分、tok/s、额度压力 |
-| `/router scene` | 查看本会话的场景和选模状态 |
-| `/router scene writing` | 固定场景，模型仍自动选。可选 `writing`、`research`、`science`、`math`、`code`、`agentic`、`general`，用 `auto` 恢复自动识别 |
-| `/router aa` | 立即刷新 AA 数据，查看 API、网页补分和本地匹配数量 |
-| `/router quota` | 刷新 5h / 7d / 月度用量 |
-| `/router dryrun <请求>` | 只看这条请求会被派给谁，不真正发送 |
-| `/router log [天数]` | 最近的决策汇总 |
-| `/router scan` | 刷新模型和额度；空闲且未锁定时，切换已不可用的当前模型 |
-| `/router pin` · `unpin` | 锁定或解锁本会话的模型 |
-| `/router on` · `off` | 打开或关闭自动路由 |
+| `/router` | 查看当前状态、场景、免费模型、实时额度与上次决策 |
+| `/router scene [auto\|<场景>]` | 查看或固定本会话场景（`general`、`code`、`agentic`、`writing`、`research`、`science`、`math`） |
+| `/router models` | 列出候选模型的有效智力分、来源、tok/s、额度压力与上下文窗口 |
+| `/router dryrun <请求>` | 仅预览该请求的分类、场景与目标模型，不真正发送 |
+| `/router aa` | 立即刷新 AA 数据（优先 `snapshotUrl`，否则 `apiKey`）并报告匹配覆盖率 |
+| `/router quota` | 刷新 5h / 7d / 月度额度窗口 |
+| `/router scan` | 刷新模型和额度；空闲且未锁定时，自动切离已不可用的当前模型 |
+| `/router log [天数]` | 汇总近期路由决策、手动覆盖、升级与执行结果 |
+| `/router pin` · `unpin` | 锁定或解锁本会话的当前模型 |
+| `/router on` · `off` | 开启（同时恢复被手动切模暂停的会话）或全局关闭自动路由 |
 
-默认自动识别场景、自动选模。手动换模型后，下次输入或使用路由命令时仅停用本会话的路由，`/router on` 恢复；显式 `/router off` 是全局设置。单独调思考档位不会关闭路由。连续两次识别到另一明确场景才自动切换。高难度或长上下文会话中，只要当前模型健康且仍达标，优先保持它。
-
-高难任务还在执行或等待你的澄清时，短句补充不会单独降档；明确换任务仍会重新评估。纯题外问可用 OMP 的 `/btw`，不把问答写入主会话。
-
-用 `sceneModels` 限定某个场景的自动选模范围，例如 `"sceneModels": {"writing": ["anthropic/claude-opus-5-5", "antigravity-cli/gemini-4-neon"]}`。它只限制路由器选出的模型，不是访问控制：池为空时主会话提示并保留原模型，子任务不派发。
+---
 
 ## ⚙️ 配置
 
-可选。在 `~/.omp/agent/smart-router.json` 里只写你要改的项：
+零配置可用。按需在 `~/.omp/agent/smart-router.json` 中只写要修改的字段：
 
 ```json
 {
   "allowedProviders": ["anthropic", "openai-codex", "antigravity-cli", "opencode-go", "meta"],
   "lowUsageHours": { "timeZone": "America/Los_Angeles", "startHour": 0, "endHour": 7, "weight": 0.2 },
+  "aa": { "apiKey": "aa_..." },
+  "sceneModels": {
+    "writing": ["anthropic/claude-opus-5-5", "antigravity-cli/gemini-4-neon"]
+  },
   "modelOverrides": {
     "meta/muse-ember-1.1": { "free": true, "freeWeight": 1.5 },
     "antigravity-cli/gemini-4-argon": { "disabled": true }
@@ -99,125 +165,137 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 ```
 
 <details>
-<summary>全部选项</summary>
+<summary><b>全部配置项</b></summary>
 
 | 选项 | 默认值 | 含义 |
 | :--- | :--- | :--- |
-| `allowedProviders` | anthropic、openai-codex、antigravity-cli、opencode-go | 可选的 provider |
-| `subscriptionProviders` | 同上 | 按套餐额度计价，不看标价 |
-| `classifierModels` | `[]`，即自动 | 优先尝试的判断模型 |
-| `allowTrainingModels` | `false` | 是否允许会拿请求训练的 `*-contributor` 模型 |
-| `cacheKeepContextTokens` | `16000` | 超过这个长度，在合格候选中更倾向于保留 d1–d2 的缓存 |
-| `switchHysteresis` | `0.14` | 切换模型所需的最小收益 |
-| `freeModelEffort` | `"max"` | 免费模型使用的 effort |
-| `lowUsageHours` | 不设 | 这些夜间时段按较低需求预测额度 |
-| `midTaskEscalation` | 3 轮简单任务 · 2 次工具错误 · 增长 14k · 每条请求最多 1 次 | 中途升级的触发条件 |
-| `weights` | latency 1.0 · prefill 1.4 · output 0.9 · quota 0.75 | 各项成本的权重 |
-| `decisionLog` | `true` | 记录本地决策日志 |
-| `modelOverrides` | `{}` | 按模型覆盖：`intelligence`、`baseTps`、`quotaWeight`、`disabled`、`free`、`freeWeight`（默认 1，越高越优先选达标的免费模型） |
-| `taskProfiles` | 见下 | 任务域 → AA 分维度的权重，可按域部分覆盖 |
-| `capabilityBlend` | `0.35` | AA 分相对偏差折算到 OMP 智力分的比例（总调整封顶 ±12） |
+| `enabled` | `true` | 全局开关 |
+| `allowedProviders` | `anthropic`、`openai-codex`、`antigravity-cli`、`opencode-go` | 允许路由的 provider 列表 |
+| `subscriptionProviders` | 同上 | 按套餐额度压力计价，不看标价 |
+| `opencodeGoPlan` | `"go"` | OpenCode Go 套餐档位（`"go"`、`"go-plus"`、`"go-teams"`），用于月度消耗计算 |
+| `classifierModels` | `[]`（自动） | 按顺序优先尝试的判断模型 |
+| `allowTrainingModels` | `false` | 是否允许参与数据训练的 `*-contributor` 模型 |
+| `cacheKeepContextTokens` | `16000` | 超过该上下文长度时，在合格候选中强化 `d1–d2` 缓存保护 |
+| `switchHysteresis` | `0.14` | 从健康达标的当前模型切走所需的最小相对收益 |
+| `freeModelEffort` | `"max"` | 免费推理模型的目标思考强度（自动裁剪到模型上限） |
+| `lowUsageHours` | 不设 | 夜间低峰时段配置（`timeZone`、`startHour`、`endHour`、`weight`） |
+| `midTaskEscalation` | 3 轮简单任务 · 2 次工具报错 · 增长 14k · 每条请求 1 次 | 中途升级触发阈值 |
+| `antigravityReplay` | 开启 · 135 KB 上限 · 保留近 3 轮 | Antigravity ACP 150 KB 重放的裁剪与远期摘要配置 |
+| `weights` | latency `1.0` · prefill `1.4` · output `0.9` · quota `0.75` | 综合成本项权重 |
+| `aa` | `{ refreshIntervalMs: 86400000 }` | `apiKey`（或 `$AA_API_KEY`）、`snapshotUrl`（或 `$AA_SNAPSHOT_URL`，优先级更高）、`refreshIntervalMs` |
+| `taskProfiles` | 内置 7 个场景 | 按场景部分覆盖各 AA 维度权重 |
+| `capabilityBlend` | `0.35` | AA 相对偏差折算到 OMP 智力分的系数（总调整封顶 `±12`） |
+| `sceneModels` | 不设 | 按场景指定 `provider/id` 精确候选白名单 |
+| `decisionLog` | `true` | 是否写入本地决策日志 `smart-router-decisions.jsonl` |
+| `modelOverrides` | `{}` | 按模型覆盖：`intelligence`、`capabilities`、`baseTps`、`quotaWeight`、`disabled`、`free`、`freeWeight` |
 
 </details>
 
-### 按任务域借用 Artificial Analysis 分数
+<details>
+<summary><b>多机共享 AA 快照镜像（Tailscale / 内网）</b></summary>
 
-以 OMP 综合智力分为基线，按场景参考模型相对自身综合分的强项。API 提供综合分和六项能力指数。缺少分项时，按同一模型版本 ID 合并 [AA 公开榜单](https://artificialanalysis.ai/leaderboards/models) 的原始评测，按各项排名合成 coding、agentic、science 相对分，**不是 AA 官方指数**。网页不可用时只用 API，不做本地模型评测。代码场景也参考工程，科研参考科学和工程；写作用法律、策略和综合分作近似，不代表真实论文写作评分。手填 `capabilities` 优先于自动数据，分档 `intelligence` 覆盖优先于两者。
+多台机器使用 `omp` 时，只需在网关机保存一份 `aa.apiKey`，启动内置只读镜像服务即可共享每日快照（不重复消耗 AA 配额，工作节点无需存 key）：
 
-**自动从 AA 拉取（推荐）**：在 artificialanalysis.ai 拿免费 key，设环境变量 `AA_API_KEY` 或写 `"aa": { "apiKey": "…" }`；多机共享时可只在一台机器拉取，其余节点设 `AA_SNAPSHOT_URL` 或 `"aa": { "snapshotUrl": "http://…/smart-router-aa.json" }` 直接拉取缓存快照，无需分发 key。router 会分页拉取 `/api/v2/language/models/free` 并把快照缓存在 `smart-router-aa.json`（默认每 24 小时后台刷新，失败不影响路由），按 slug/名称规范化后精确匹配本地模型 id（代号模型对不上就是对不上，不做模糊猜测）。`/router aa` 手动立即刷新并回报匹配数。手动填分仍保留：
+```bash
+# 在网关机启动（仅绑定 Tailscale / 内网 IP，不暴露公网）
+BUN_BE_BUN=1 omp ~/.omp/agent/extensions/smart-router/src/aa-mirror.ts --bind=100.99.163.49:4001
+```
+
+提供接口：
+- `GET /smart-router-aa.json` — 返回缓存的 `AaSnapshot` JSON（每 24h 自动刷新并与磁盘同步）
+- `GET /health` — 返回 `{ ok, models, webMatches, fetchedAt }`
+
+工作节点删去 `apiKey`，配置 `smart-router.json`（或环境变量 `AA_SNAPSHOT_URL`）：
 
 ```json
 {
-  "aa": { "apiKey": "…", "refreshIntervalMs": 86400000 },
-  "modelOverrides": {
-    "anthropic/claude-opus-5-5": { "capabilities": { "general": 55, "coding": 62, "legal": 58 } }
-  },
-  "taskProfiles": { "writing": { "legal": 0.5, "general": 0.2 } }
+  "aa": {
+    "snapshotUrl": "http://100.99.163.49:4001/smart-router-aa.json"
+  }
 }
 ```
 
+</details>
+
+---
+
 ## 🔍 工作原理
 
-<details>
-<summary><b>评级</b>：判断模型</summary>
+```mermaid
+flowchart LR
+  P[用户请求] --> J[轻量判断模型<br/>d1–d5 · 场景 · 阶段]
+  J --> S[会话场景状态<br/>自动防抖 / 手动固定]
+  S --> F[门槛过滤<br/>智力线 · 窗口 · 模型池 · 健康度]
+  F --> C[综合打分<br/>AA 强项 · 延迟 · KV 缓存 · 额度]
+  C --> R[模型 + Effort]
+  R -.->|工具报错 / 超轮数 / 上下文暴涨| E[中途升级]
+  E -.-> F
+```
 
-- 判断模型看到的是请求摘录，加上最近四轮的结构化元数据。原始历史和工具输出都留在本地。超时 4.5 秒。
-- 判断模型自动挑选：从 OMP 智力分 ≥ 35 的模型里，按实测延迟加额度成本排序。
-  - 某个判断模型失败一次，就先冷却 10 分钟；每再失败一次冷却时间翻倍，最长 6 小时。
-- 如果所有判断模型都失败，也不会往低处猜：只要不是简单的确认，一律按 d3 处理。
-- “继续”“好的”这类回复沿用当前任务的评级。要降一档，需要连续两次评得更低。
+<details>
+<summary><b>评级</b> — 判断模型与续接逻辑</summary>
+
+- 判断模型仅接收有界请求摘录和最近四轮的结构化元数据，原始对话与工具输出保留在本地；单次超时 `4.5 s`。
+- 自动从 OMP 智力分 ≥ `35` 的模型里按实测延迟加额度成本挑选判断模型；失败一次冷却 `10 分钟`，连续失败翻倍，最长 `6 小时`。
+- 所有判断模型都不可用时，非简单确认一律按 `d3` 兜底，绝不往低猜。
+- 「继续」「好的」沿用当前任务；降档需连续两次低难度常规轮次；高难任务未结束时的短句补充自动保持原模型与思考强度。
 
 </details>
 
 <details>
-<summary><b>打分</b>：能力、延迟、缓存、额度</summary>
+<summary><b>打分</b> — 能力、延迟、缓存与额度</summary>
 
-- **每个“模型 × effort”组合的预期成本**由四项相加：
-  - 失败的风险；
-  - 延迟，权重从 d1 到 d5 由 ×1 降到 ×0.15；
-  - 切换模型带来的重新 prefill，权重从 d1 到 d5 由 ×1 降到 ×0.1；
-  - 输出和思考 token。
-
-  延迟和 prefill 的权重随难度降低，所以难的任务不会因为上下文长而升不上去。
-- **计费方式**：
-  - 订阅 provider 按“额度权重 × 5h/7d 压力”计；
-  - 其他 provider 按标价计；
-  - 免费模型不计 token 成本。
-- **额度有富余**：某个 provider 的额度压力低于 0.9 时，d2–d4 的任务升一档。
-- **插队的小问题**：d4 以上的任务后，独立的 d1–d2 问答不换模型，也不覆盖待继续的任务；新的实现任务会覆盖。d1–d3 的 default/`task` 子任务未指定模型时优先走便宜的路由。子任务保留可用的已配置模型，并提供其他渠道给 OMP 原生重试切换。
-- **迟滞阈值**：防止在几个分数接近的模型之间来回切换。
+- **每个 `(模型, effort)` 组合的预期成本**由四项构成：失败风险、延迟（权重从 `d1` 到 `d5` 由 `×1` 降至 `×0.15`）、切模重算 prefill（`×1` 降至 `×0.1`）以及输出与思考 token——确保长上下文不会阻碍难题升档。
+- **计价方式**：订阅渠道按 `quotaWeight × 5h/7d 压力` 计费；OpenCode Go 叠加月度消耗与峰谷倍率；按量渠道用标价；免费模型不计 token 成本。
+- **额度富余**：渠道压力低于 `0.9` 时，`d2–d4` 任务自动升一档。
+- **子任务**：优先保留健康的已配置模型，`d1–d3` 的默认/`task` 子任务优先走低成本模型，并为 omp 原生重试附加跨渠道备选。
 
 </details>
 
 <details>
-<summary><b>兜底</b>：升级、额度、故障切换</summary>
+<summary><b>兜底</b> — 升级、额度、故障切换与重放裁剪</summary>
 
-- **中途升级**（每条请求最多一次）：
-  - 连续两轮工具报错；
-  - 简单任务跑了 3 轮还没结束；
-  - 上下文增长 14k，此时按 d4 重新评估。
-- **额度**：
-  - 从 omp auth-gateway 的 `/v1/usage` 或 `omp usage` 读取；
-  - 周度预测参考最近 24 小时的用量；
-  - 5 小时窗口用到 96% 以上，或者收到明确的限流，这两种情况优先于其他规则。
-- **故障切换**：
-  - 策略或隐私类错误：隔离对应模型 24 小时；
-  - 限流：按提示的重置时间隔离，未提供时间则隔离 20 分钟；明确是账号或套餐限额时，同渠道的模型也暂停使用；
-  - 重新扫描不会清除尚未到期的隔离，也不会重发失败请求。
+- **中途升级**（每条请求最多 1 次）：连续 2 轮工具报错、简单任务跑满 3 轮未结束、或上下文增长 `14k`（按 `d4` 重评）。
+- **额度感知**：读取 omp `auth-gateway`（`/v1/usage`）或 `omp usage`；周度预测结合近 24 小时用量；5h 窗口 ≥ `96%` 或明确限流时优先保护。
+- **故障切换**：策略/隐私报错隔离模型 `24 小时`；限流按提示重置时间隔离（缺省 `20 分钟`），账号/套餐级限额同步冷却整个 provider；不会自动重发失败请求。
+- **Antigravity ACP 重放保护**：超 `150 KB` 上限时按阶段无损裁剪思考/工具输出、摘要远期历史并锁定前缀。
 
 </details>
+
+---
 
 ## 🔒 本地数据
 
-全部存放在 `~/.omp/agent/`，权限为 `0600`：
+全部保存在 `~/.omp/agent/`，权限均为 `0600`：
 
-| 文件 | 内容 |
+| 文件 | 用途 |
 | :--- | :--- |
-| `smart-router.json` | 配置 |
-| `smart-router-telemetry.json` | 速度、错误、隔离记录 |
-| `smart-router-quota.json` | 额度缓存 |
-| `smart-router-cooldowns/` | 从失败请求得到的渠道账号冷却时间 |
-| `smart-router-decisions.jsonl` | 决策日志 |
+| `smart-router.json` | 个人配置覆盖 |
+| `smart-router-aa.json` | Artificial Analysis API 与公开榜单缓存快照 |
+| `smart-router-telemetry.json` | 实时速度 EMA、TTFT、判断延迟、报错与隔离状态 |
+| `smart-router-quota.json` | 5h/7d 额度缓存、网关模型列表与 OpenCode Go 额度表 |
+| `smart-router-cooldowns/` | 从失败请求记录的 provider 级账号冷却 |
+| `smart-router-decisions.jsonl` | 本地决策日志（仅截前 120 字；超 5 MB 自动轮换；设 `"decisionLog": false` 可关闭） |
 
-决策日志里每条请求只保留前 120 个字，超过 5 MB 会自动轮换；设 `"decisionLog": false` 可以关闭。
+---
 
 ## 🧪 开发
 
 ```bash
-BUN_BE_BUN=1 omp test    # 使用 omp 自带的 Bun
+BUN_BE_BUN=1 omp test    # 使用 omp 内置 Bun 运行时
 ```
 
-`src/` 目录：
-
-| 文件 | 作用 |
+| 模块（`src/`） | 职责 |
 | :--- | :--- |
-| `index.ts` | 钩子和命令 |
-| `catalog.ts` | 扫描模型 |
-| `classifier.ts` | 判断模型 |
-| `scorer.ts` | 决策打分 |
-| `quota.ts` | 额度计算 |
-| `decisions.ts` | 决策日志 |
-| `storage.ts` | 文件读写 |
+| `index.ts` | omp 生命周期钩子、会话场景、状态栏与 `/router` 命令 |
+| `classifier.ts` | 判断模型选择、难度/场景/阶段评级与短句保档 |
+| `scorer.ts` | 门槛过滤、AA 场景加权、成本打分、迟滞保护与中途升级 |
+| `catalog.ts` | 模型扫描、免费/限免识别与实时额度压力更新 |
+| `aa.ts` · `aa-web.ts` | AA API 分页拉取、公开榜单排名合成与 `snapshotUrl` 导入 |
+| `aa-mirror.ts` | 独立只读 HTTP 镜像服务，支持多机共享 AA 快照 |
+| `quota.ts` · `allowance.ts` | 5h/7d 额度轮询、消耗预测与 OpenCode Go 月度/峰谷计价 |
+| `antigravity-context.ts` | Antigravity ACP 150 KB 重放裁剪、远期摘要与前缀锁 |
+| `decisions.ts` · `storage.ts` · `types.ts` | 决策日志、`0600` 原子持久化与共享类型定义 |
 
 ## License
 

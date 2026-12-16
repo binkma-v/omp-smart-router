@@ -1,40 +1,105 @@
 <div align="center">
 
-<img src="assets/banner.svg" alt="omp-smart-router: prompt → difficulty d1–d5 → score → model + effort" width="880">
+<img src="assets/banner.svg" alt="omp-smart-router: difficulty, scene, quota &amp; KV-cache aware model routing for omp" width="880">
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![omp extension](https://img.shields.io/badge/omp-extension-6f42c1.svg)](https://github.com/can1357/oh-my-pi)
+<br/>
 
-English · [中文](README.zh-CN.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2563eb.svg?style=flat-square)](LICENSE)
+[![omp extension](https://img.shields.io/badge/omp-extension-7c3aed.svg?style=flat-square)](https://github.com/can1357/oh-my-pi)
+[![Runtime: Bun](https://img.shields.io/badge/runtime-Bun-0f172a.svg?style=flat-square)](https://bun.sh)
+
+**English** · [简体中文](README.zh-CN.md)
 
 </div>
 
-An extension for [omp](https://github.com/can1357/oh-my-pi) that picks **the model and thinking effort for every prompt**. It is built for people who keep several AI plans in one terminal, so that easy questions don't burn frontier quota, hard ones don't land on weak models, and paid quota doesn't expire unused.
+An extension for [omp](https://github.com/can1357/oh-my-pi) that automatically chooses the **model and thinking effort** for every prompt. Built for developers running multiple AI subscriptions in one terminal—so trivial turns don't burn frontier quota, hard reasoning never lands on weak models, long KV caches aren't needlessly broken, and paid quota doesn't expire unused.
+
+---
 
 ## ✨ Features
 
-| | |
-| :--- | :--- |
-| 🎯 **Difficulty first** | A judge model rates each prompt d1–d5. A model must clear OMP's intelligence bar before cost counts. |
-| 📊 **Plan-aware** | Subscription tokens cost quota × live 5h/7d pressure. Spare quota routes work one level up. |
-| ♻️ **KV-cache aware** | Cache savings break ties within the eligible pool; a long context alone does not rule out a free route. |
-| 🧩 **Easy asides stay put** | A quick question inside hard work keeps the current model. Easy subagents go cheap. |
-| 🚀 **Mid-task escalation** | Tool errors, long-running easy tasks or context growth trigger one reassessment. |
-| 🛡️ **Failover** | Blocked models and exhausted accounts are skipped. A successful fallback changes the active model without resending the failed request. |
-| 🆓 **Free and promo models** | Rescanned every 10 min and preferred for d1–d3 when healthy, capable, and large enough for the request. Models that train on your data are off by default. |
-| 📝 **Decision log** | Every route, override and outcome is logged locally. `/router log` summarizes them. |
+| | Feature | What it does |
+| :---: | :--- | :--- |
+| 🎯 | **Difficulty-first gating** | A fast judge rates each prompt `d1–d5`. Candidates must clear the intelligence floor before cost or speed breaks ties. |
+| 🧭 | **Session scenes** | Tracks 7 domains (`general`, `code`, `agentic`, `writing`, `research`, `science`, `math`) automatically or via `/router scene`, independently of model routing. |
+| 📈 | **AA benchmark blending** | Adjusts OMP baseline intelligence by each model's relative domain strength using the Artificial Analysis API + public benchmark ranks. |
+| 📊 | **Live quota pacing** | Subscription turns cost `quotaWeight × 5h/7d pressure`; OpenCode Go also accounts for monthly allowance burn and peak pricing. Surplus quota promotes work one tier up. |
+| ♻️ | **KV-cache & hard-task hold** | Protects active caches via hysteresis, keeps short follow-up constraints on the incumbent hard-task model/effort, and holds steady during long/hard sessions. |
+| 🚀 | **Mid-task escalation** | Consecutive tool errors, slow easy turns, or sharp context growth trigger one mid-task reassessment while keeping difficulty and scene visible in the status bar. |
+| 🛡️ | **Failover & replay guard** | Skips quarantined models and exhausted accounts, adds cross-provider fallbacks for subagents, and trims/summarizes Antigravity ACP replays under the 150 KB cap. |
+| 🌐 | **Multi-machine AA mirror** | Run one lightweight `aa-mirror.ts` daemon on a gateway host and point worker nodes at `aa.snapshotUrl`—zero duplicated API keys or quota burn. |
+| 🆓 | **Free & promo scanning** | Rescans every 10 min and routes healthy `d1–d3` turns to qualifying free models. Training-opt-in (`*-contributor`) models are excluded by default. |
+
+---
 
 ## 🗺️ Routing at a glance
 
-| | Difficulty | Min. intelligence | Effort floor | Typical choice\* |
-| :---: | :--- | :---: | :---: | :--- |
-| 🟢 | **d1** trivial | 15 | low | free model |
-| 🟢 | **d2** routine | 25 | low | free model |
-| 🟡 | **d3** several dependent steps | 38 | medium | capable free model, otherwise a qualifying paid model |
-| 🟠 | **d4** difficult tradeoffs | 50 | high | frontier (e.g. Gemini Neon · high) |
-| 🟣 | **d5** original reasoning | 58 | xhigh | strongest frontier model |
+### Difficulty tiers
 
-<sub>\* Dry run with Claude, ChatGPT/Codex, Google AI Pro and OpenCode Go signed in. Live choices also depend on quota, latency and context size.</sub>
+| | Tier | Min. intelligence | Effort floor | Typical choice\* |
+| :---: | :--- | :---: | :---: | :--- |
+| 🟢 | **d1** trivial | `15` | `low` | Qualifying free model (`max` effort) |
+| 🟢 | **d2** routine | `25` | `low` | Qualifying free model (`max` effort) |
+| 🟡 | **d3** multi-step | `38` | `medium` | Capable free model, else qualifying paid model |
+| 🟠 | **d4** difficult tradeoffs | `50` | `high` | Frontier model (e.g. Gemini Neon · `high`) |
+| 🟣 | **d5** original reasoning | `58` | `xhigh` | Strongest frontier model |
+
+<sub>\* Typical choices with Claude, ChatGPT/Codex, Google AI Pro, and OpenCode Go signed in. Live routes also weigh domain delta, quota pressure, latency, and context size.</sub>
+
+### Status bar anatomy
+
+```text
+# Normal route
+router: d4 · auto/code/execution ↪ · keep-cache · claude-opus-5-5:high (frontier)
+        │    │    │    │         │   │             └─ chosen model:effort (tier)
+        │    │    │    │         │   └─ active KV cache preserved (ctx ≥ 16k)
+        │    │    │    │         └─ continuing previous task
+        │    │    │    └─ task phase (analysis / design / execution / verification / wrapup)
+        │    │    └─ active scene domain
+        │    └─ scene mode (auto/ or manual/)
+        └─ rated difficulty (d1–d5)
+
+# Mid-task escalation / failover (difficulty & scene are preserved, never overwritten)
+router: d4 · manual/writing/analysis ↪ · escalated (tool_errors) · claude-opus-5-5:high (frontier)
+router: d3 · auto/code/analysis · recovered · claude-opus-5-5:medium (frontier)
+```
+
+---
+
+## 🧭 Session scenes & control
+
+Scene selection and model routing are **two independent axes**, both automatic by default:
+
+| User action | Scene selection | Model routing |
+| :--- | :--- | :--- |
+| Default (no command) | AI auto-detect (`auto/<domain>`) | Automatic |
+| `/router scene writing` | Pinned to `manual/writing` | Still automatic (scored for `writing`) |
+| `/router scene auto` | Back to AI auto-detect | Automatic (unless off/pinned) |
+| `/model` manual switch | Preserved | Auto-suspended for this session (`router: off · manual model`) |
+| `/router on` | Preserved | Resumes automatic routing |
+| `/router off` | — | Globally disabled |
+
+- **Sticky scenes**: auto-switching scenes requires two consecutive predictions of another specific domain, so a quick side edit never flips a writing session.
+- **Hard-task stability**: during high-difficulty or long-context sessions, a healthy incumbent that still qualifies stays put; short follow-up additions to an unfinished hard task keep its model and effort instead of downgrading. Use omp's native `/btw` for unrelated questions you want to keep out of main history.
+- **Per-scene model pools**: restrict router candidates for specific scenes via `sceneModels` (e.g. limiting `writing` to your preferred prose models). Not an access control—if a pool has no usable model, the main model stays unchanged with a warning and subagent spawns are blocked.
+
+### Task domains & Artificial Analysis profiles
+
+The router blends each model's **relative domain strength** against its own AA general score into omp's intelligence baseline (default `capabilityBlend: 0.35`, capped at `±12` int points).
+
+| Scene | Primary AA dimensions & benchmarks |
+| :--- | :--- |
+| `general` | Intelligence Index (`general`) |
+| `code` | Coding (`FrontierCode 2.0`, `TerminalBench 4.1`), Agentic, Engineering |
+| `agentic` | Agentic (`AutomationBench`, `AA Briefcase`, `TerminalBench 4.1`), Strategy |
+| `writing` | Writing proxy (`legal`, `strategy`, `general`—AA has no dedicated writing board) |
+| `research` | Science, Engineering, Strategy, Economics |
+| `science` | Science (`Terminal-Bench Science`, `CritPt v2 Hard`, `HLE Diamond`) |
+| `math` | Science, Engineering, General |
+
+> Missing API dimensions (`coding`, `agentic`, `science` on the free AA tier) are calibrated from [AA public leaderboard](https://artificialanalysis.ai/leaderboards/models) raw benchmark ranks matched by **exact variant ID**—these are router-specific relative scores, not official AA indices. Manual `capabilities` overrides beat AA data; per-effort `intelligence` overrides beat both. No local quality evaluations are ever run.
+
+---
 
 ## 🚀 Quick start
 
@@ -43,55 +108,55 @@ omp plugin marketplace add binkma-v/omp-smart-router
 omp plugin install omp-smart-router@binkma-v
 ```
 
-Restart omp and type `/router`. The router uses whichever providers are signed in.
+Restart `omp` and run `/router`—it automatically discovers whichever providers you are signed into.
 
 <details>
-<summary>Other ways to install</summary>
+<summary>Other installation & upgrade methods</summary>
 
 ```bash
-# as a plain extension (loaded at every start, kept by `omp update`)
+# Install as a plain extension (auto-loaded on every start, preserved across `omp update`)
 git clone https://github.com/binkma-v/omp-smart-router.git ~/.omp/agent/extensions/smart-router
 
-# for one session only
+# Try for a single session
 omp -e ./omp-smart-router/src/index.ts
 
-# upgrade the plugin
+# Upgrade the marketplace plugin
 omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@binkma-v
 ```
 
 </details>
 
+---
+
 ## ⌨️ Commands
 
-| Command | |
+| Command | Description |
 | :--- | :--- |
-| `/router` | Status, free models, quotas, last decision |
-| `/router models` | Candidates with intelligence, tok/s and quota pressure |
-| `/router scene [auto\|writing\|research\|science\|math\|code\|agentic\|general]` | Show or select the session scene without pinning a model |
-| `/router aa` | Refresh Artificial Analysis scores and report coverage |
-| `/router quota` | Refresh 5h / 7d / monthly usage |
-| `/router dryrun <prompt>` | Where a prompt would go, without sending it |
-| `/router log [days]` | Summary of recent decisions |
-| `/router scan` | Refresh models and quotas; switch an unavailable active model when idle and unpinned |
-| `/router pin` · `unpin` | Lock the model for this session |
-| `/router on` · `off` | Turn routing on or off |
+| `/router` | Status report: scene, router state, free models, live quotas, last decision |
+| `/router scene [auto\|<domain>]` | Inspect or set the session scene (`general`, `code`, `agentic`, `writing`, `research`, `science`, `math`) |
+| `/router models` | Candidate table with effective intelligence, source, tok/s, quota pressure, and context window |
+| `/router dryrun <prompt>` | Preview classification, scene, and chosen model without sending the prompt |
+| `/router aa` | Force-refresh Artificial Analysis scores (from `snapshotUrl` or `apiKey`) and report match counts |
+| `/router quota` | Refresh 5h / 7d / monthly usage windows |
+| `/router scan` | Refresh models and quotas; switch away from an unavailable active model when idle and unpinned |
+| `/router log [days]` | Summarize recent routing decisions, overrides, escalations, and outcomes |
+| `/router pin` · `unpin` | Lock or unlock the current model for this session |
+| `/router on` · `off` | Enable (clears session manual-model off) or globally disable routing |
 
-Both scene detection and model choice default to automatic. Two consecutive predictions of another specific scene change the active scene. For hard tasks and long contexts, a healthy model that still qualifies stays put. A manual model change suspends routing for this session on the next input or router command. `/router on` resumes; explicit `/router off` is global.
-
-Short additions to a hard task that is still running or waiting for clarification keep its routing budget. An explicit new task is rated separately. Use OMP’s `/btw` for unrelated questions you want to keep out of the main conversation.
-
-Set `sceneModels` to restrict router choices, e.g. `"sceneModels": {"writing": ["anthropic/claude-opus-5-5", "antigravity-cli/gemini-4-neon"]}`. This is not access control: an empty pool leaves the main model unchanged with a warning and blocks subagent dispatch.
-
-Set `AA_API_KEY` or `aa.apiKey` for daily background refreshes (or point worker nodes at a shared mirror via `AA_SNAPSHOT_URL` / `aa.snapshotUrl`). The router supplements missing API dimensions with relative coding, agentic and science ranks from [AA public benchmarks](https://artificialanalysis.ai/leaderboards/models), matching exact variant IDs. These are not official indices. Writing uses legal, strategy and general scores as proxies. No local quality evaluations run.
+---
 
 ## ⚙️ Configuration
 
-Optional. Put only the keys you want to change in `~/.omp/agent/smart-router.json`:
+Zero config required. Put only the keys you want to override in `~/.omp/agent/smart-router.json`:
 
 ```json
 {
   "allowedProviders": ["anthropic", "openai-codex", "antigravity-cli", "opencode-go", "meta"],
   "lowUsageHours": { "timeZone": "America/Los_Angeles", "startHour": 0, "endHour": 7, "weight": 0.2 },
+  "aa": { "apiKey": "aa_..." },
+  "sceneModels": {
+    "writing": ["anthropic/claude-opus-5-5", "antigravity-cli/gemini-4-neon"]
+  },
   "modelOverrides": {
     "meta/muse-ember-1.1": { "free": true, "freeWeight": 1.5 },
     "antigravity-cli/gemini-4-argon": { "disabled": true }
@@ -100,94 +165,138 @@ Optional. Put only the keys you want to change in `~/.omp/agent/smart-router.jso
 ```
 
 <details>
-<summary>All options</summary>
+<summary><b>All configuration options</b></summary>
 
 | Key | Default | Meaning |
 | :--- | :--- | :--- |
-| `allowedProviders` | anthropic, openai-codex, antigravity-cli, opencode-go | Providers to choose from |
-| `subscriptionProviders` | same | Billed by plan quota, not list price |
-| `classifierModels` | `[]` = automatic | Judge models to try first |
-| `allowTrainingModels` | `false` | Allow `*-contributor` models that train on requests |
-| `cacheKeepContextTokens` | `16000` | Stronger d1–d2 cache protection among eligible candidates |
-| `switchHysteresis` | `0.14` | Minimum gain before switching |
-| `freeModelEffort` | `"max"` | Effort on free models |
-| `lowUsageHours` | unset | Night hours counted at reduced demand |
-| `midTaskEscalation` | 3 easy turns · 2 tool errors · 14k growth · 1 per prompt | Escalation triggers |
-| `weights` | latency 1.0 · prefill 1.4 · output 0.9 · quota 0.75 | Cost-term weights |
-| `decisionLog` | `true` | Keep the local decision log |
-| `modelOverrides` | `{}` | Per model: `intelligence`, `baseTps`, `quotaWeight`, `disabled`, `free`, `freeWeight` (default 1; higher favors a qualifying free model) |
+| `enabled` | `true` | Global router on/off switch |
+| `allowedProviders` | `anthropic`, `openai-codex`, `antigravity-cli`, `opencode-go` | Providers eligible for routing |
+| `subscriptionProviders` | same | Billed by plan quota pressure instead of list token prices |
+| `opencodeGoPlan` | `"go"` | OpenCode Go tier (`"go"`, `"go-plus"`, `"go-teams"`) for monthly allowance burn |
+| `classifierModels` | `[]` (auto) | Ordered judge model overrides |
+| `allowTrainingModels` | `false` | Allow `*-contributor` models that opt in to training |
+| `cacheKeepContextTokens` | `16000` | Context threshold for stronger `d1–d2` cache protection among eligible candidates |
+| `switchHysteresis` | `0.14` | Minimum relative score gain required to switch off a healthy qualifying model |
+| `freeModelEffort` | `"max"` | Target effort on free reasoning models (clamped to each model's max) |
+| `lowUsageHours` | unset | Off-peak hours weighted at reduced expected burn (`timeZone`, `startHour`, `endHour`, `weight`) |
+| `midTaskEscalation` | 3 easy turns · 2 tool errors · 14k growth · 1/prompt | Mid-task escalation thresholds |
+| `antigravityReplay` | enabled · 135 KB cap · 3 recent turns | Stage 1–3 replay pruning & far-history summarization for Antigravity ACP |
+| `weights` | latency `1.0` · prefill `1.4` · output `0.9` · quota `0.75` | Cost-function weights |
+| `aa` | `{ refreshIntervalMs: 86400000 }` | `apiKey` (or `$AA_API_KEY`), `snapshotUrl` (or `$AA_SNAPSHOT_URL`, takes precedence), `refreshIntervalMs` |
+| `taskProfiles` | built-in 7 domains | Partial per-domain AA capability weight overrides |
+| `capabilityBlend` | `0.35` | Fraction of AA relative delta blended onto omp intelligence (capped at `±12`) |
+| `sceneModels` | unset | Per-scene exact `provider/id` candidate allowlists |
+| `decisionLog` | `true` | Write local decision history to `smart-router-decisions.jsonl` |
+| `modelOverrides` | `{}` | Per-model overrides: `intelligence`, `capabilities`, `baseTps`, `quotaWeight`, `disabled`, `free`, `freeWeight` |
 
 </details>
+
+<details>
+<summary><b>Multi-machine AA snapshot mirror (Tailscale / LAN)</b></summary>
+
+When running `omp` on multiple machines, only one gateway host needs an `aa.apiKey`. Run the bundled read-only mirror daemon on that host:
+
+```bash
+# On the gateway host (bound to your Tailscale/LAN IP, never public)
+BUN_BE_BUN=1 omp ~/.omp/agent/extensions/smart-router/src/aa-mirror.ts --bind=100.99.163.49:4001
+```
+
+Endpoints:
+- `GET /smart-router-aa.json` — cached `AaSnapshot` JSON (auto-refreshed every 24h, synced with disk)
+- `GET /health` — `{ ok, models, webMatches, fetchedAt }`
+
+On worker machines, omit `apiKey` and point `smart-router.json` (or `$AA_SNAPSHOT_URL`) at the mirror:
+
+```json
+{
+  "aa": {
+    "snapshotUrl": "http://100.99.163.49:4001/smart-router-aa.json"
+  }
+}
+```
+
+</details>
+
+---
 
 ## 🔍 How it works
 
-<details>
-<summary><b>Rating</b>: the judge</summary>
+```mermaid
+flowchart LR
+  P[Prompt] --> J[Fast Judge<br/>d1–d5 · domain · phase]
+  J --> S[Session Scene<br/>sticky auto / manual]
+  S --> F[Eligibility Gate<br/>int floor · ctx · pool · health]
+  F --> C[Score Candidates<br/>AA delta · latency · KV cache · quota]
+  C --> R[Model + Effort]
+  R -.->|tool errors / overflow / ctx growth| E[Mid-task Escalation]
+  E -.-> F
+```
 
-- The judge sees the prompt excerpt plus metadata from up to four earlier turns. Raw history and tool output stay local. The timeout is 4.5 s.
-- Judges are picked automatically: OMP-rated models with intelligence ≥ 35, ordered by measured latency plus quota cost.
-  - A judge that fails cools down for 10 min, doubling on each repeat up to 6 h.
-- If every judge fails, the router never guesses low: anything beyond an acknowledgement counts as d3.
-- "continue" or "ok" keeps the current task's rating. Dropping a level takes two easier ratings in a row.
+<details>
+<summary><b>Rating</b> — the judge & continuation rules</summary>
+
+- Sends only a bounded prompt excerpt plus structured metadata from up to four recent turns; raw conversation history and tool outputs stay local. Timeout is `4.5 s`.
+- Judges are chosen automatically from omp-rated models with intelligence ≥ `35`, ranked by measured latency plus quota cost. Failed judges cool down for `10 min`, doubling per repeat up to `6 h`.
+- If all judges fail, non-trivial prompts default to `d3`—never guessing low.
+- Continuations (`continue`, `ok`) inherit the active task; stepping down a difficulty tier requires two routine easier turns in a row; short constraints sent during an unfinished hard task hold the active model and effort.
 
 </details>
 
 <details>
-<summary><b>Scoring</b>: capability, latency, cache, quota</summary>
+<summary><b>Scoring</b> — capability, latency, cache, quota</summary>
 
-- **Expected cost per model × effort** adds up four terms:
-  - the risk of failure;
-  - latency, weighted ×1 → 0.15 from d1 to d5;
-  - re-prefill on a switch, weighted ×1 → 0.1 from d1 to d5;
-  - output and thinking tokens.
-
-  Because the latency and re-prefill weights shrink, a long context never blocks an upgrade on hard work.
-- **Billing:**
-  - subscription providers cost quota weight × 5h/7d pressure;
-  - other providers use list prices;
-  - free models have no token cost.
-- **Spare quota:** a provider below 0.9 pressure takes d2–d4 work one level up.
-- **Easy aside** after a d4+ task: an independent d1–d2 question keeps the current model and effort without replacing the task. A new implementation does replace it. Unconfigured default/`task` subagents on d1–d3 start on the cheaper route. Subagents keep usable configured choices first and get backup providers for OMP's native retry.
-- **Hysteresis** stops the router flapping between similar models.
+- **Expected cost per `(model, effort)`** combines four terms: failure risk, latency (weight scales `×1 → ×0.15` from `d1` to `d5`), cold re-prefill (`×1 → ×0.1`), and output + thinking tokens—so long contexts never block hard-task upgrades.
+- **Billing**: subscription providers pay `quotaWeight × 5h/7d pressure`; OpenCode Go factors monthly allowance burn and peak-hour multipliers; metered providers use list prices; free models have zero token cost.
+- **Spare quota**: a provider below `0.9` pressure routes `d2–d4` work one difficulty level higher.
+- **Subagents**: preserve healthy configured selectors first, route unconfigured `d1–d3` default/`task` children cheaply, and append one fallback per backup provider for omp's native retry.
 
 </details>
 
 <details>
-<summary><b>Safety nets</b>: escalation, quota, failover</summary>
+<summary><b>Safety nets</b> — escalation, quota, failover, replay trimming</summary>
 
-- **Escalation** (at most one per prompt):
-  - two tool-error turns in a row;
-  - an easy task still running after 3 turns;
-  - 14k tokens of context growth, which triggers a reassessment at d4.
-- **Quota:**
-  - read from an omp auth-gateway (`/v1/usage`) or from `omp usage`;
-  - weekly forecasts use the last 24 h of usage;
-  - a 5h window at 96% or more, or an explicit rate limit, always wins.
-- **Failover:**
-  - policy errors quarantine the affected model for 24 h;
-  - rate limits quarantine the model until the reported reset (20 min if no reset is reported); explicit account or plan limits also block other models on that provider;
-  - scanning does not clear an active cooldown or resend a failed request.
+- **Escalation** (at most once per prompt): 2 consecutive tool-error turns, an easy task still running after 3 tool turns, or `+14k` context growth (reassessed at `d4`).
+- **Quota**: reads from omp `auth-gateway` (`/v1/usage`) or `omp usage`; weekly forecasts use rolling 24h burn; a 5h window ≥ `96%` or an explicit rate limit always triggers protection.
+- **Failover**: policy errors quarantine a model for `24 h`; rate limits quarantine until the reported reset (`20 min` fallback); account/plan limits cool down the entire provider. Failed requests are never automatically resent.
+- **Antigravity ACP replay guard**: adapts replays above the `150 KB` ACP limit via non-destructive pruning, far-history summarization, and prefix locking.
 
 </details>
+
+---
 
 ## 🔒 Local data
 
-Everything stays in `~/.omp/agent/` with `0600` permissions:
+All files live in `~/.omp/agent/` with `0600` permissions:
 
-- `smart-router.json`: config
-- `smart-router-telemetry.json`: speed, errors, quarantines
-- `smart-router-quota.json`: quota cache
-- `smart-router-cooldowns/`: provider account cooldowns observed from failed requests
-- `smart-router-decisions.jsonl`: decision log, with the first 120 characters of each prompt. It rotates at 5 MB; set `"decisionLog": false` to turn it off.
+| File | Purpose |
+| :--- | :--- |
+| `smart-router.json` | User configuration overrides |
+| `smart-router-aa.json` | Cached Artificial Analysis API + public benchmark snapshot |
+| `smart-router-telemetry.json` | Live EMA tok/s, TTFT, judge latencies, error streaks, and quarantines |
+| `smart-router-quota.json` | Cached 5h/7d quotas, gateway model list, and OpenCode Go allowances |
+| `smart-router-cooldowns/` | Provider-wide account cooldowns observed from failed requests |
+| `smart-router-decisions.jsonl` | Local decision log (first 120 chars per prompt; rotates at 5 MB; disable via `"decisionLog": false`) |
+
+---
 
 ## 🧪 Development
 
 ```bash
-BUN_BE_BUN=1 omp test    # Bun runtime bundled with omp
+BUN_BE_BUN=1 omp test    # uses the Bun runtime bundled with omp
 ```
 
-`src/`: `index.ts` hooks and commands · `catalog.ts` model scan · `classifier.ts` judge · `scorer.ts` decision · `quota.ts` pacing · `decisions.ts` log · `storage.ts` files
+| Module (`src/`) | Responsibility |
+| :--- | :--- |
+| `index.ts` | omp lifecycle hooks, session scenes, status bar, and `/router` commands |
+| `classifier.ts` | Fast judge selection, difficulty/domain/phase rating, and follow-up hold |
+| `scorer.ts` | Eligibility gating, AA domain blending, cost scoring, hysteresis, and escalation |
+| `catalog.ts` | Model discovery, free/promo detection, and live quota pressure updates |
+| `aa.ts` · `aa-web.ts` | AA API pagination, public leaderboard rank calibration, and `snapshotUrl` import |
+| `aa-mirror.ts` | Standalone read-only HTTP mirror daemon for sharing AA snapshots across machines |
+| `quota.ts` · `allowance.ts` | 5h/7d quota polling, burn forecasting, and OpenCode Go monthly/peak pricing |
+| `antigravity-context.ts` | Antigravity ACP 150 KB replay pruning, summarization, and prefix locking |
+| `decisions.ts` · `storage.ts` · `types.ts` | Decision logging, atomic `0600` persistence, and shared types |
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
