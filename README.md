@@ -20,8 +20,6 @@ An extension for [omp](https://github.com/can1357/oh-my-pi) that automatically c
 
 <img src="assets/demo.gif" alt="OMP terminal recording: three fresh sessions start at auto/general, then switch to writing (d4), code (d4), and math (d5) after typed prompts" width="880">
 
-A 29-second recording of three fresh sessions with typed prompts. Each starts at `auto/general`; after the prompt is submitted, the router updates the scene, difficulty, model and effort, shown in the status bar and the title bar. The recording interrupts each request right after routing, so it shows the decision, not an answer. The judge is an LLM, so ratings can vary between runs; this recording raises the judge timeout to 12 s.
-
 ## ✨ Features
 
 | | Feature | What it does |
