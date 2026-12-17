@@ -18,7 +18,7 @@
 
 ## 终端实录
 
-<img src="assets/demo.gif" alt="OMP 终端实录：三个新会话都从 auto/general 开始，输入提示词后分别切换到写作 d4、代码 d4 和数学 d5" width="880">
+<img src="assets/demo.gif" alt="OMP 终端实录：同一会话里，小问题走免费模型，多步修复走 DeepSeek V4.1 Flash，d4、d5 升到 Opus 5.5，换成新的小问题后降低思考档位" width="880">
 
 ## ✨ 核心特性
 

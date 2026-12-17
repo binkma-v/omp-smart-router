@@ -18,7 +18,7 @@ An extension for [omp](https://github.com/can1357/oh-my-pi) that automatically c
 
 ## Terminal demo
 
-<img src="assets/demo.gif" alt="OMP terminal recording: three fresh sessions start at auto/general, then switch to writing (d4), code (d4), and math (d5) after typed prompts" width="880">
+<img src="assets/demo.gif" alt="OMP terminal recording: one session sends a trivial question to a free model and a multi-step fix to DeepSeek V4.1 Flash, escalates to Opus 5.5 at d4 and d5, then lowers effort on a new trivial question" width="880">
 
 ## ✨ Features
 
