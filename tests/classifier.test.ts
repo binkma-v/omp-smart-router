@@ -47,6 +47,21 @@ test("raises uncertain technical tasks once and does not compound on repeated re
 	expect((await classifyPrompt("check again", false, catalog, DEFAULT_CONFIG, ctx, [state])).difficulty).toBe(4);
 });
 
+test("an explicit new task is rated without earlier goals so a quick question can step down", async () => {
+	const ctx = context("prove the bound", "done");
+	const hard = {
+		...classifyHeuristic("设计", false), difficulty: 5 as const, taskDifficulty: 5 as const,
+		goal: "prove routing bound", classifierModel: catalog[0]!.key,
+	};
+	answer = '{"d":1,"k":"qa","dom":"general","phase":"analysis","follow":true}';
+	const rating = await classifyPrompt("New task: what does git stash pop do?", false, catalog, DEFAULT_CONFIG, ctx,
+		[{ sessionId: "current", leafId: "1", classification: hard }]);
+	const request = (judge.mock.calls.at(-1) as unknown as [unknown, { messages: { content: string }[] }])[1];
+	expect(request.messages[0]!.content).toContain('"recent":[]');
+	expect(request.messages[0]!.content).not.toContain("prove routing bound");
+	expect(rating).toMatchObject({ difficulty: 1, continued: false, holdCurrent: false });
+});
+
 test("a plain continuation interrupts the easier-turn streak and makes no judge call", async () => {
 	const ctx = context("work", "done");
 	const state = { sessionId: "current", leafId: "1", classification: classifyHeuristic("设计", false) };

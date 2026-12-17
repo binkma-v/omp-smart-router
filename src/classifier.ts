@@ -23,7 +23,7 @@ const CLASSIFIER_SYSTEM_PROMPT = [
 	"Use 0..1 for reasoning depth, novelty of solution, number of interacting constraints (complexity), unresolved uncertainty, mechanical execution share, and confidence in this assessment.",
 	"Rate the hardest requested step: 1 trivial, 2 routine, 3 several dependent steps, 4 difficult tradeoffs, 5 original reasoning under interacting constraints. Judge the action, not vocabulary or length.",
 	"Consider implied work and cost of mistakes. A brief instruction can require reconciling requirements, handling partial failure, or preserving invariants. A request to explain an already known fact is often easy.",
-	"Follow is true for the same objective, including correcting or adding constraints to earlier work, executing a proposal, or verifying it. An unrelated request starts fresh. If the input combines multiple user messages, rate the hardest requested step, not just the last message. Verification and wrapup are exclusively checking or reporting.",
+	"Follow is true for the same objective, including correcting or adding constraints to earlier work, executing a proposal, or verifying it. An unrelated request starts fresh. If this input itself combines several user messages, rate the hardest step within it; never rate earlier turns listed in the metadata. Verification and wrapup are exclusively checking or reporting.",
 	"Summarize the goal in under 15 words. Exclude names, quotes, identifiers, paths and secrets.",
 ].join("\n");
 
@@ -334,9 +334,10 @@ export async function classifyPrompt(
 			holdCurrent: hardPrior, judgeAttempt: undefined,
 		};
 	}
-	const rating = await rateTurn(text, hasImages, catalog, config, ctx, history);
-	const fallbackFollow = rating.source === "heuristic" && /^(继续|接着|然后|再|按刚才|刚才|上一步|先跑|现在验证|回到|go back|now verify|改吧?$)/i.test(text);
+	// An explicit new task must not inherit earlier goals or difficulty from the judge's metadata.
 	const startsNewTask = NEW_TASK.test(text);
+	const rating = await rateTurn(text, hasImages, catalog, config, ctx, startsNewTask ? [] : history);
+	const fallbackFollow = rating.source === "heuristic" && /^(继续|接着|然后|再|按刚才|刚才|上一步|先跑|现在验证|回到|go back|now verify|改吧?$)/i.test(text);
 	const related = !startsNewTask && (rating.continued || fallbackFollow) ? prior : undefined;
 	const phase = rating.phase ?? inferPhase(text);
 	const confidence = rating.demand?.confidence ?? 1;
