@@ -1,7 +1,7 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { ALLOWANCE_PROVIDER, allowanceQuotaWeight } from "./allowance.ts";
 import { buildAaIndex, matchAaCapabilities } from "./aa.ts";
-import { computeProviderQuotaState } from "./quota.ts";
+import { computeProviderQuotaState, quotaKeyForModel } from "./quota.ts";
 import {
 	type AaSnapshot,
 	type DiscoveredModel,
@@ -325,10 +325,15 @@ export function scanAvailableModels(
 		quotaSnapshot?.gatewayModelIds && quotaSnapshot.gatewayModelIds.length > 0
 			? new Set(quotaSnapshot.gatewayModelIds)
 			: undefined;
-	// Only providers the gateway actually serves are checked against its list; a provider configured
+	// Only providers routed through the gateway are checked against its list; a provider configured
 	// directly on this machine (e.g. its own API key) is not stale just because the gateway lacks it.
+	// Providers come from models.yml, so one the gateway stopped serving entirely is still checked;
+	// snapshots written before that field existed fall back to the providers named in the served ids.
 	const gatewayProviders = gatewayModels
-		? new Set([...gatewayModels].map((id) => id.slice(0, id.indexOf("/"))))
+		? new Set(quotaSnapshot?.gatewayProviders ?? [...gatewayModels].flatMap((id) => {
+				const slash = id.indexOf("/");
+				return slash > 0 ? [id.slice(0, slash)] : [];
+			}))
 		: undefined;
 
 	for (const model of models) {
@@ -340,7 +345,8 @@ export function scanAvailableModels(
 		seen.add(key);
 
 		// When connected via auth-gateway, skip stale bundled models not actually served by the gateway.
-		if (gatewayModels && gatewayProviders?.has(model.provider) && !gatewayModels.has(key)) continue;
+		// A gateway listing bare ids still matches by model id.
+		if (gatewayModels && gatewayProviders?.has(model.provider) && !gatewayModels.has(key) && !gatewayModels.has(model.id)) continue;
 		if (config.modelOverrides[key]?.disabled) continue;
 
 		if (!config.allowTrainingModels && TRAINING_OPT_IN_PATTERN.test(model.id)) continue;
@@ -419,8 +425,11 @@ export function updateQuotaPressure(
 		if (entry && typeof config.modelOverrides[item.key]?.quotaWeight !== "number") {
 			item.profile.quotaWeight = allowanceQuotaWeight(entry, config.opencodeGoPlan, now) ?? item.profile.quotaWeight;
 		}
-		const state = states.get(item.model.provider);
-		item.quotaPressure = state?.pressureMultiplier ?? 1;
-		item.quotaExhausted = state?.exhausted ?? false;
+		// A model group's own limits (e.g. Antigravity Gemini vs Claude/GPT) plus any provider-wide state.
+		const group = quotaKeyForModel(item.model.provider, item.model.id, states.keys());
+		const relevant = [states.get(group), group === item.model.provider ? undefined : states.get(item.model.provider)]
+			.filter((state) => state !== undefined);
+		item.quotaExhausted = relevant.some((state) => state.exhausted);
+		item.quotaPressure = relevant.length > 0 ? Math.max(...relevant.map((state) => state.pressureMultiplier)) : 1;
 	}
 }

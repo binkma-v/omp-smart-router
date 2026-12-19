@@ -223,6 +223,8 @@ export interface QuotaSnapshot {
 	allowances?: GoAllowanceTable;
 	/** Authoritative list of `${provider}/${id}` served by auth-gateway `/v1/models`, when using a gateway. */
 	gatewayModelIds?: string[];
+	/** models.yml providers routed through that gateway; any of their models missing from `gatewayModelIds` is stale. */
+	gatewayProviders?: string[];
 }
 
 
@@ -357,6 +359,12 @@ export interface RouterConfig {
 	scanIntervalMs: number;
 	/** Background refresh interval for 5h/7d provider quota snapshots (ms). */
 	quotaRefreshIntervalMs: number;
+	/**
+	 * Command printing `agy usage --json` for Antigravity group quotas. Unset: the newest
+	 * omp-managed `agy` on this host. Set it (e.g. an `ssh` command) when Antigravity is signed in
+	 * elsewhere; `[]` disables the fetch.
+	 */
+	antigravityUsageCommand?: string[];
 	/** Timeout for fast difficulty classifier call (ms). */
 	classifierTimeoutMs: number;
 	/**

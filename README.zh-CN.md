@@ -185,6 +185,7 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 | `switchHysteresis` | `0.14` | 从健康达标的当前模型切走所需的最小相对收益 |
 | `freeModelEffort` | `"max"` | 免费推理模型的目标思考强度（自动裁剪到模型上限） |
 | `lowUsageHours` | 不设 | 夜间低峰时段配置（`timeZone`、`startHour`、`endHour`、`weight`） |
+| `antigravityUsageCommand` | 本机最新的 `~/.omp/antigravity-cli/bin/*/agy usage --json` | 读取 Antigravity 分组额度（Gemini 组与 Claude/GPT 组各自限额）的命令；Antigravity 登录在另一台机器时设为 `ssh` 命令，`[]` 表示关闭 |
 | `midTaskEscalation` | 3 轮简单任务 · 2 次工具报错 · 增长 14k · 每条请求 1 次 | 中途升级触发阈值 |
 | `antigravityReplay` | 开启 · 135 KB 上限 · 保留近 3 轮 | Antigravity ACP 150 KB 重放的裁剪与远期摘要配置 |
 | `weights` | latency `1.0` · prefill `1.4` · output `0.9` · quota `0.75` | 综合成本项权重 |

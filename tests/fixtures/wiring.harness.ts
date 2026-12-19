@@ -34,6 +34,9 @@ mock.module("@oh-my-pi/pi-ai", () => ({
 		return { content: [{ type: "text", text: judgeReply }] };
 	},
 }));
+mock.module("@oh-my-pi/pi-coding-agent/config/registry", () => ({
+	lookup: () => undefined,
+}));
 
 function model(provider: string, id: string, int: number, free = false) {
 	return {
@@ -62,6 +65,7 @@ describe("extension wiring", () => {
 			getContextUsage: () => ({ tokens: 2_000 }),
 		};
 		const pi = {
+			pi: { settings: {} },
 			on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<void>) => handlers.set(name, fn),
 			registerCommand() {},
 			appendEntry: (type: string, data: unknown) => saved.push({ type: "custom", customType: type, data }),
@@ -119,6 +123,7 @@ describe("extension wiring", () => {
 			getContextUsage: () => ({ tokens: 2_000 }),
 		};
 		smartRouter({
+			pi: { settings: {} },
 			on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, fn),
 			registerCommand() {},
 			appendEntry: (type: string, data: unknown) => saved.push({ type: "custom", customType: type, data }),
@@ -210,6 +215,7 @@ describe("extension wiring", () => {
 		let command!: (args: string, ctx: unknown) => Promise<void>;
 		let thinking = "medium";
 		smartRouter({
+			pi: { settings: {} },
 			on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, fn),
 			registerCommand: (_: string, { handler }: { handler: typeof command }) => { command = handler; },
 			appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
@@ -318,6 +324,7 @@ describe("extension wiring", () => {
 			getContextUsage: () => ({ tokens: 60_000 }),
 		};
 		smartRouter({
+			pi: { settings: {} },
 			on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, fn),
 			registerCommand() {},
 			appendEntry: (type: string, data: unknown) => saved.push({ type: "custom", customType: type, data }),
@@ -444,6 +451,7 @@ describe("extension wiring", () => {
 			const handlers = new Map<string, (event: unknown, context: unknown) => Promise<unknown>>();
 			let command!: (args: string, context: unknown) => Promise<unknown>;
 			smartRouter({
+				pi: { settings: {} },
 				on: (name: string, fn: (event: unknown, context: unknown) => Promise<unknown>) => handlers.set(name, fn),
 				registerCommand: (_: string, { handler }: { handler: typeof command }) => { command = handler; },
 				setModel: async (next: typeof neon) => {

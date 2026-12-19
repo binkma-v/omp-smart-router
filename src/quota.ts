@@ -11,6 +11,21 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 const EXHAUSTED_THRESHOLD = 0.96;
 const MODELS_YML_PATH = path.join(os.homedir(), ".omp", "agent", "models.yml");
+const AGY_BIN_DIR = path.join(os.homedir(), ".omp", "antigravity-cli", "bin");
+export const ANTIGRAVITY_PROVIDER = "antigravity-cli";
+const GROUP_FILLER: Record<string, true> = { and: true, model: true, models: true };
+
+interface AgyUsageBucket {
+	window?: string;
+	remaining_fraction?: number;
+	reset_time?: string;
+	disabled?: boolean;
+}
+
+interface AgyUsageOutput {
+	status?: string;
+	command?: { data?: { groups?: { name?: string; buckets?: AgyUsageBucket[] }[] } };
+}
 
 interface RawUsageLimit {
 	id?: string;
@@ -102,7 +117,10 @@ export function trackQuotaUsage(previous: QuotaSnapshot, next: QuotaSnapshot, qu
 	return {
 		...next,
 		providers,
-		gatewayModelIds: next.gatewayModelIds ?? previous.gatewayModelIds,
+		// The served list and the providers it covers travel together.
+		...(next.gatewayModelIds
+			? { gatewayModelIds: next.gatewayModelIds, gatewayProviders: next.gatewayProviders }
+			: { gatewayModelIds: previous.gatewayModelIds, gatewayProviders: previous.gatewayProviders }),
 		allowances: next.allowances ?? previous.allowances,
 	};
 }
@@ -240,6 +258,89 @@ export function computeProviderQuotaState(
 	};
 }
 
+/**
+ * Quota key for one model. Grouped quotas are stored as `${provider}:${token}+${token}`
+ * (e.g. `antigravity-cli:claude+gpt`); a model belongs to the group whose token its id contains.
+ * Falls back to the provider-wide key.
+ */
+export function quotaKeyForModel(provider: string, modelId: string, keys: Iterable<string>): string {
+	const id = modelId.toLowerCase();
+	const prefix = `${provider}:`;
+	for (const key of keys) {
+		if (key.startsWith(prefix) && key.slice(prefix.length).split("+").some((token) => id.includes(token))) return key;
+	}
+	return provider;
+}
+
+/** Provider of a quota key (`antigravity-cli:gemini` -> `antigravity-cli`). */
+export function quotaKeyProvider(key: string): string {
+	const sep = key.indexOf(":");
+	return sep < 0 ? key : key.slice(0, sep);
+}
+
+/** Parse `agy usage --json`: each model group shares its own weekly and 5-hour limits. */
+export function parseAntigravityUsage(rawJson: string, now = Date.now(), quiet?: LowUsageHours): QuotaSnapshot | undefined {
+	let parsed: AgyUsageOutput;
+	try {
+		parsed = JSON.parse(rawJson) as AgyUsageOutput;
+	} catch {
+		return undefined;
+	}
+	if (parsed.status !== "SUCCESS") return undefined;
+	const providers: Record<string, ProviderQuotaState> = {};
+	for (const group of parsed.command?.data?.groups ?? []) {
+		const tokens = (group.name?.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((t) => !GROUP_FILLER[t]);
+		if (tokens.length === 0) continue;
+		const windows: QuotaWindowSnapshot[] = [];
+		for (const bucket of group.buckets ?? []) {
+			// A disabled bucket does not limit requests (e.g. 5h while the weekly limit is hit).
+			if (bucket.disabled || !bucket.window || typeof bucket.remaining_fraction !== "number") continue;
+			const resetsAt = bucket.reset_time ? Date.parse(bucket.reset_time) : Number.NaN;
+			windows.push({
+				id: bucket.window,
+				usedFraction: 1 - bucket.remaining_fraction,
+				durationMs: defaultDurationMs(bucket.window),
+				resetsAt: Number.isFinite(resetsAt) ? resetsAt : undefined,
+			});
+		}
+		const key = `${ANTIGRAVITY_PROVIDER}:${tokens.join("+")}`;
+		providers[key] = computeProviderQuotaState(key, windows, now, now, quiet);
+	}
+	return Object.keys(providers).length > 0 ? { updatedAt: now, providers } : undefined;
+}
+
+/** Newest omp-managed Antigravity CLI on this host. */
+function localAgyUsageCommand(): string[] | undefined {
+	try {
+		const latest = fs.readdirSync(AGY_BIN_DIR)
+			.filter((version) => fs.existsSync(path.join(AGY_BIN_DIR, version, "agy")))
+			.sort(new Intl.Collator(undefined, { numeric: true }).compare)
+			.at(-1);
+		return latest ? [path.join(AGY_BIN_DIR, latest, "agy"), "usage", "--json"] : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Antigravity group quotas from `agy usage --json`. `command` overrides the local binary
+ * (e.g. an `ssh` to the host signed in to Antigravity); an empty command disables the fetch.
+ */
+export async function fetchAntigravityQuota(
+	command: readonly string[] | undefined,
+	timeoutMs = 15_000,
+	quiet?: LowUsageHours,
+): Promise<QuotaSnapshot | undefined> {
+	const argv = command ?? localAgyUsageCommand();
+	if (!argv?.length) return undefined;
+	try {
+		const { stdout } = await execFileAsync(argv[0]!, argv.slice(1), { timeout: timeoutMs, maxBuffer: 1024 * 1024 });
+		return parseAntigravityUsage(stdout, Date.now(), quiet);
+	} catch {
+		return undefined;
+	}
+}
+
 export function parseUsageReports(rawJson: string, now = Date.now(), quiet?: LowUsageHours): QuotaSnapshot | undefined {
 	try {
 		const parsed = JSON.parse(rawJson) as RawUsageOutput;
@@ -281,65 +382,42 @@ export function parseUsageReports(rawJson: string, now = Date.now(), quiet?: Low
 	}
 }
 
+export interface GatewayConfig {
+	endpoint: GatewayEndpoint;
+	/** models.yml providers that reach `endpoint` (`transport: pi-native`). */
+	providers: string[];
+}
+
 /**
- * Detect an oh-my-pi auth-gateway (`transport: pi-native`) endpoint from `~/.omp/agent/models.yml`
- * (supports both YAML and JSON forms) so remote gateway clients can read `/v1/usage` directly.
+ * Detect the oh-my-pi auth-gateway (`transport: pi-native`) from `~/.omp/agent/models.yml` (YAML or JSON,
+ * anchors and aliases included) so remote gateway clients can read `/v1/usage` and `/v1/models` directly.
+ * The first pi-native provider names the endpoint; every provider on that endpoint is reported.
  */
-export function detectGatewayEndpoint(modelsFileContent?: string): GatewayEndpoint | undefined {
+export function detectGateway(modelsFileContent?: string): GatewayConfig | undefined {
 	let content = modelsFileContent;
 	if (content === undefined) {
 		try {
-			if (!fs.existsSync(MODELS_YML_PATH)) return undefined;
 			content = fs.readFileSync(MODELS_YML_PATH, "utf8");
 		} catch {
 			return undefined;
 		}
 	}
-
-	const trimmed = content.trim();
-	if (trimmed.startsWith("{")) {
-		try {
-			const parsed = JSON.parse(trimmed) as {
-				providers?: Record<string, { baseUrl?: string; transport?: string; apiKey?: string }>;
-			};
-			for (const p of Object.values(parsed.providers ?? {})) {
-				if (p?.transport === "pi-native" && p.baseUrl && p.apiKey) {
-					return { baseUrl: p.baseUrl.replace(/\/+$/, ""), apiKey: p.apiKey };
-				}
-			}
-		} catch {
-			return undefined;
-		}
+	let parsed: { providers?: Record<string, { baseUrl?: unknown; transport?: unknown; apiKey?: unknown } | null> } | null;
+	try {
+		parsed = Bun.YAML.parse(content) as typeof parsed;
+	} catch {
 		return undefined;
 	}
 
-	// Lightweight YAML scan for the first `pi-native` provider block.
-	let baseUrl: string | undefined;
-	let apiKey: string | undefined;
-	let isPiNative = false;
-
-	for (const rawLine of content.split(/\r?\n/)) {
-		const line = rawLine.replace(/#.*$/, "");
-		if (/^\s{2}[a-zA-Z0-9_-]+:\s*$/.test(line)) {
-			if (isPiNative && baseUrl && apiKey) {
-				return { baseUrl: baseUrl.replace(/\/+$/, ""), apiKey };
-			}
-			baseUrl = undefined;
-			apiKey = undefined;
-			isPiNative = false;
-			continue;
-		}
-		const kv = line.match(/^\s+(baseUrl|transport|apiKey):\s*["']?([^"'\s]+)["']?\s*$/);
-		if (!kv) continue;
-		if (kv[1] === "baseUrl") baseUrl = kv[2];
-		else if (kv[1] === "apiKey") apiKey = kv[2];
-		else if (kv[1] === "transport" && kv[2] === "pi-native") isPiNative = true;
+	let endpoint: GatewayEndpoint | undefined;
+	const providers: string[] = [];
+	for (const [name, p] of Object.entries(parsed?.providers ?? {})) {
+		if (p?.transport !== "pi-native" || typeof p.baseUrl !== "string" || typeof p.apiKey !== "string") continue;
+		const baseUrl = p.baseUrl.replace(/\/+$/, "");
+		endpoint ??= { baseUrl, apiKey: p.apiKey };
+		if (baseUrl === endpoint.baseUrl) providers.push(name);
 	}
-
-	if (isPiNative && baseUrl && apiKey) {
-		return { baseUrl: baseUrl.replace(/\/+$/, ""), apiKey };
-	}
-	return undefined;
+	return endpoint && { endpoint, providers };
 }
 
 async function fetchGatewayModelIds(
@@ -392,17 +470,18 @@ async function fetchQuotaFromGateway(
 
 export async function fetchQuotaSnapshot(timeoutMs = 4000, quiet?: LowUsageHours): Promise<QuotaSnapshot | undefined> {
 	// 1. Prefer auth-gateway `/v1/usage` + `/v1/models` in parallel (fast ~30ms HTTP GET).
-	const gateway = detectGatewayEndpoint();
+	const gateway = detectGateway();
 	if (gateway) {
 		const [fromGw, modelIds] = await Promise.all([
-			fetchQuotaFromGateway(gateway, timeoutMs, quiet),
-			fetchGatewayModelIds(gateway, timeoutMs),
+			fetchQuotaFromGateway(gateway.endpoint, timeoutMs, quiet),
+			fetchGatewayModelIds(gateway.endpoint, timeoutMs),
 		]);
+		const served = modelIds ? { gatewayModelIds: modelIds, gatewayProviders: gateway.providers } : {};
 		if (fromGw) {
-			return { ...fromGw, gatewayModelIds: modelIds };
+			return { ...fromGw, ...served };
 		}
 		if (modelIds) {
-			return { updatedAt: Date.now(), providers: {}, gatewayModelIds: modelIds };
+			return { updatedAt: Date.now(), providers: {}, ...served };
 		}
 	}
 
@@ -441,10 +520,10 @@ export function formatQuotaReport(
 	for (const provider of allowedProviders) {
 		const state = snapshot.providers[provider];
 		if (!state) {
-			lines.push(`  ${provider.padEnd(16)} unavailable -> neutral 1.00x (rate-limit backoff still active)`);
+			lines.push(`  ${provider.padEnd(22)} unavailable -> neutral 1.00x (rate-limit backoff still active)`);
 		} else {
 			const fresh = computeProviderQuotaState(provider, state.windows, state.fetchedAt, now, quiet);
-			lines.push(`  ${provider.padEnd(16)} ${fresh.summary}`);
+			lines.push(`  ${provider.padEnd(22)} ${fresh.summary}`);
 		}
 	}
 	return lines.join("\n");

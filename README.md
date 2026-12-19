@@ -185,6 +185,7 @@ Zero config required. Put only the keys you want to override in `~/.omp/agent/sm
 | `switchHysteresis` | `0.14` | Minimum relative score gain required to switch off a healthy qualifying model |
 | `freeModelEffort` | `"max"` | Target effort on free reasoning models (clamped to each model's max) |
 | `lowUsageHours` | unset | Off-peak hours weighted at reduced expected burn (`timeZone`, `startHour`, `endHour`, `weight`) |
+| `antigravityUsageCommand` | newest `~/.omp/antigravity-cli/bin/*/agy usage --json` | Command printing Antigravity group quotas (Gemini vs Claude/GPT limits); set an `ssh` command when Antigravity is signed in on another host, `[]` to disable |
 | `midTaskEscalation` | 3 easy turns · 2 tool errors · 14k growth · 1/prompt | Mid-task escalation thresholds |
 | `antigravityReplay` | enabled · 135 KB cap · 3 recent turns | Stage 1–3 replay pruning & far-history summarization for Antigravity ACP |
 | `weights` | latency `1.0` · prefill `1.4` · output `0.9` · quota `0.75` | Cost-function weights |

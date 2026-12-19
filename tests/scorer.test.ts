@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { scanAvailableModels } from "../src/catalog.ts";
-import { computeProviderQuotaState, detectGatewayEndpoint, trackQuotaUsage } from "../src/quota.ts";
+import { computeProviderQuotaState, detectGateway, parseAntigravityUsage, trackQuotaUsage } from "../src/quota.ts";
 import { capabilityDelta, chooseRoute, evaluateMidTaskEscalation, type RouteInput } from "../src/scorer.ts";
 import { DEFAULT_CONFIG } from "../src/storage.ts";
 import type { Classification, QuotaSnapshot, TelemetryStore } from "../src/types.ts";
@@ -693,6 +693,53 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(decision!.switchedModel).toBe(true);
 	});
 
+	test("an exhausted Antigravity model group blocks only its own models", () => {
+		const now = Date.now();
+		const bucket = (window: string, remaining: number, resetMs?: number, disabled?: boolean) => ({
+			window,
+			remaining_fraction: remaining,
+			...(resetMs === undefined ? {} : { reset_time: new Date(now + resetMs).toISOString() }),
+			...(disabled ? { disabled } : {}),
+		});
+		const usage = JSON.stringify({
+			status: "SUCCESS",
+			command: { data: { groups: [
+				{ name: "Gemini Models", buckets: [bucket("weekly", 0, 22 * HOUR_MS), bucket("5h", 1, undefined, true)] },
+				{ name: "Claude and GPT models", buckets: [bucket("weekly", 0.49, 2 * DAY_MS), bucket("5h", 1)] },
+			] } },
+		});
+		const quota = parseAntigravityUsage(usage, now)!;
+		expect(Object.keys(quota.providers).sort()).toEqual(["antigravity-cli:claude+gpt", "antigravity-cli:gemini"]);
+
+		const catalog = scanAvailableModels([
+			...SAMPLE_MODELS,
+			fakeModel("antigravity-cli", "claude-opus-5-5", { int: 70, input: 5, output: 25 }),
+		], DEFAULT_CONFIG, {}, quota, now);
+		const byKey = (key: string) => catalog.find((m) => m.key === key)!;
+		expect(byKey("antigravity-cli/gemini-4-neon").quotaExhausted).toBe(true);
+		expect(byKey("antigravity-cli/gemini-4-hydrogen").quotaExhausted).toBe(true);
+		expect(byKey("antigravity-cli/claude-opus-5-5").quotaExhausted).toBe(false);
+		expect(byKey("anthropic/claude-opus-5-5").quotaExhausted).toBe(false);
+
+		const decision = chooseRoute({
+			catalog,
+			classification: hardResearchTurn,
+			currentModelKey: "antigravity-cli/gemini-4-neon",
+			contextTokens: 20_000,
+			config: DEFAULT_CONFIG,
+		});
+		expect(decision!.chosen.modelKey).not.toStartWith("antigravity-cli/gemini");
+
+		// After the weekly reset the stored snapshot stops blocking the group.
+		const later = scanAvailableModels(SAMPLE_MODELS, DEFAULT_CONFIG, {}, quota, now + DAY_MS);
+		expect(later.find((m) => m.key === "antigravity-cli/gemini-4-neon")!.quotaExhausted).toBe(false);
+	});
+
+	test("rejects agy usage output that is not a successful report", () => {
+		expect(parseAntigravityUsage(JSON.stringify({ status: "ERROR" }))).toBeUndefined();
+		expect(parseAntigravityUsage("Please log in")).toBeUndefined();
+	});
+
 	test("never falls back to exhausted models even when other candidates recently errored", () => {
 		const catalog = scanAvailableModels([
 			fakeModel("anthropic", "exhausted", { int: 64 }),
@@ -706,17 +753,25 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(chooseRoute(input)).toBeUndefined();
 	});
 
-	test("parses gateway endpoint from both YAML and JSON models.yml", () => {
+	test("detects gateway endpoint and providers from both YAML and JSON models.yml", () => {
 		const yaml = `
 providers:
   anthropic:
     baseUrl: http://127.0.0.1:4000/
     transport: pi-native
     apiKey: demo-token-123
+  openai:
+    baseUrl: http://127.0.0.1:4000
+    transport: pi-native
+    apiKey: demo-token-123
+  direct:
+    baseUrl: http://127.0.0.1:5000
+    transport: pi-native
+    apiKey: demo-token-999
 `;
-		expect(detectGatewayEndpoint(yaml)).toEqual({
-			baseUrl: "http://127.0.0.1:4000",
-			apiKey: "demo-token-123",
+		expect(detectGateway(yaml)).toEqual({
+			endpoint: { baseUrl: "http://127.0.0.1:4000", apiKey: "demo-token-123" },
+			providers: ["anthropic", "openai"],
 		});
 
 		const json = JSON.stringify({
@@ -728,9 +783,9 @@ providers:
 				},
 			},
 		});
-		expect(detectGatewayEndpoint(json)).toEqual({
-			baseUrl: "http://127.0.0.1:4000",
-			apiKey: "demo-token-456",
+		expect(detectGateway(json)).toEqual({
+			endpoint: { baseUrl: "http://127.0.0.1:4000", apiKey: "demo-token-456" },
+			providers: ["anthropic"],
 		});
 	});
 

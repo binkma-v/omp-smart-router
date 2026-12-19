@@ -1,5 +1,6 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import {
 	AntigravityContextManager,
 	createDefaultSummarizer,
@@ -21,7 +22,16 @@ import {
 } from "./decisions.ts";
 import { ALLOWANCE_PROVIDER, ALLOWANCE_TTL_MS, fetchGoAllowances } from "./allowance.ts";
 import { AA_REFRESH_MS, buildAaIndex, fetchAaSnapshot, fetchAaSnapshotFromUrl, matchAaCapabilities } from "./aa.ts";
-import { computeProviderQuotaState, fetchQuotaSnapshot, formatQuotaReport, trackQuotaUsage } from "./quota.ts";
+import {
+	ANTIGRAVITY_PROVIDER,
+	computeProviderQuotaState,
+	fetchAntigravityQuota,
+	fetchQuotaSnapshot,
+	formatQuotaReport,
+	quotaKeyForModel,
+	quotaKeyProvider,
+	trackQuotaUsage,
+} from "./quota.ts";
 import { chooseRoute, evaluateMidTaskEscalation, type RouteInput } from "./scorer.ts";
 import {
 	CONFIG_PATH,
@@ -94,6 +104,13 @@ interface ActiveSetting {
 
 const ACCOUNT_LIMIT = /\b(?:individual|account|subscription|plan|organization)(?:'s)? (?:usage |rate )?(?:quota|limit)\b|\binsufficient_quota\b/i;
 const RATE_LIMIT = /rate[ _-]limit|too many requests|(?:usage limit|quota) (?:reached|exceeded|exhausted)|\binsufficient_quota\b/i;
+// Provider moderation rejected this conversation (e.g. Codex `invalid_prompt`). The block is tied to the
+// prompt, not the model's health, so it gets a short quarantine and the fallback leaves that provider.
+const PROMPT_POLICY = /\binvalid_prompt\b|flagged as potentially violating|violat\w* (?:our |the )?usage polic/i;
+const PROMPT_POLICY_QUARANTINE_MS = 10 * 60_000;
+const RETRY_ENABLED = lookup("retry.enabled");
+const RETRY_MODEL_FALLBACK = lookup("retry.modelFallback");
+const RETRY_FALLBACK_CHAINS = lookup("retry.fallbackChains");
 const SELECTOR_EFFORT = /:(?:off|minimal|low|medium|high|xhigh|max|persistent|auto|inherit)$/;
 
 function selectorProvider(selector: string): string | undefined {
@@ -102,6 +119,18 @@ function selectorProvider(selector: string): string | undefined {
 }
 
 function quotaResetDelay(message: string): number {
+	// OMP appends the provider reset hint as `retry-after-ms=<ms>`; honour it before
+	// falling back to prose ("resets in ...") or the 20-minute default.
+	const retryAfterMs = message.match(/\bretry-after-ms\s*[:=]\s*(\d+(?:\.\d+)?)/i);
+	if (retryAfterMs) {
+		const ms = Number(retryAfterMs[1]);
+		if (Number.isFinite(ms) && ms > 0) return ms;
+	}
+	const retryAfterSeconds = message.match(/\bretry-after\s*[:=]\s*["']?(\d+(?:\.\d+)?)\b/i);
+	if (retryAfterSeconds) {
+		const seconds = Number(retryAfterSeconds[1]);
+		if (Number.isFinite(seconds) && seconds > 0) return seconds * 1000;
+	}
 	const reset = message.match(/\bresets?\s+in\s+(?=\d)(?:(\d+)\s*d\s*)?(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\s*)?(?:(\d+)\s*s)?/i);
 	const seconds = reset ? Number(reset[1] ?? 0) * 86400 + Number(reset[2] ?? 0) * 3600 +
 		Number(reset[3] ?? 0) * 60 + Number(reset[4] ?? 0) : 0;
@@ -164,7 +193,10 @@ function reportProviders(
 	catalog: readonly DiscoveredModel[],
 	quota: QuotaSnapshot,
 ): string[] {
-	if (config.allowedProviders.length > 0) return config.allowedProviders;
+	const groups = Object.keys(quota.providers).filter((key) => key !== quotaKeyProvider(key));
+	if (config.allowedProviders.length > 0) {
+		return [...config.allowedProviders, ...groups.filter((key) => config.allowedProviders.includes(quotaKeyProvider(key)))];
+	}
 	return [...new Set([...catalog.map((m) => m.model.provider), ...Object.keys(quota.providers)])];
 }
 
@@ -272,26 +304,32 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			allowanceAllowed &&
 			(catalog.length === 0 || catalog.some((m) => m.model.provider === ALLOWANCE_PROVIDER)) &&
 			Date.now() - (quota.allowances?.fetchedAt ?? 0) >= ALLOWANCE_TTL_MS;
+		const antigravityDue =
+			(config.allowedProviders.length === 0 || config.allowedProviders.includes(ANTIGRAVITY_PROVIDER)) &&
+			(catalog.length === 0 || catalog.some((m) => m.model.provider === ANTIGRAVITY_PROVIDER));
+		// Each source applies as soon as it lands: a slow `agy` (often over ssh) must not hold back the rest.
+		const apply = (next: QuotaSnapshot | undefined) => {
+			if (!next || (Object.keys(next.providers).length === 0 && (next.gatewayModelIds?.length ?? 0) === 0)) return;
+			quota = trackQuotaUsage(quota, next, config.lowUsageHours);
+			saveQuotaSnapshot(quota);
+			// Force catalog rebuild on next turn so updated 5h/7d pressures & gateway models apply immediately.
+			lastScanAt = 0;
+		};
 		quotaRefreshInFlight = Promise.all([
-			fetchQuotaSnapshot(undefined, config.lowUsageHours),
-			allowancesDue ? fetchGoAllowances() : undefined,
+			fetchQuotaSnapshot(undefined, config.lowUsageHours).then(apply),
+			antigravityDue
+				? fetchAntigravityQuota(config.antigravityUsageCommand, undefined, config.lowUsageHours).then(apply)
+				: undefined,
+			allowancesDue
+				? fetchGoAllowances().then((allowances) => {
+						if (!allowances) return;
+						quota = { ...quota, allowances };
+						saveQuotaSnapshot(quota);
+						lastScanAt = 0;
+					})
+				: undefined,
 		])
-			.then(([next, allowances]) => {
-				if (allowances) {
-					quota = { ...quota, allowances };
-					saveQuotaSnapshot(quota);
-					lastScanAt = 0;
-				}
-				if (
-					next &&
-					(Object.keys(next.providers).length > 0 || (next.gatewayModelIds?.length ?? 0) > 0)
-				) {
-					quota = trackQuotaUsage(quota, next, config.lowUsageHours);
-					saveQuotaSnapshot(quota);
-					// Force catalog rebuild on next turn so updated 5h/7d pressures & gateway models apply immediately.
-					lastScanAt = 0;
-				}
-			})
+			.then(() => {})
 			.finally(() => {
 				quotaRefreshInFlight = undefined;
 			});
@@ -343,23 +381,31 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		}
 	};
 
+	/** Quota state key for a model: its quota group when one is known, else the provider. */
+	const quotaKey = (provider: string, modelId: string) =>
+		quotaKeyForModel(provider, modelId, Object.keys(quota.providers));
+
 	const quotaWithCooldowns = (now = Date.now(), available?: readonly { provider: string }[]): QuotaSnapshot => {
 		let providers = quota.providers;
 		const observed = new Map<string, number>();
 		for (const [model, stats] of Object.entries(telemetry)) {
 			const provider = selectorProvider(model);
 			if (provider && (stats.blockedUntil ?? 0) > now && ACCOUNT_LIMIT.test(stats.blockReason ?? "")) {
-				observed.set(provider, Math.max(observed.get(provider) ?? 0, stats.blockedUntil!));
+				const key = quotaKey(provider, model.slice(provider.length + 1));
+				observed.set(key, Math.max(observed.get(key) ?? 0, stats.blockedUntil!));
 			}
 		}
+		const keys = [...Object.keys(quota.providers), ...observed.keys()];
 		const providersToCheck =
 			config.allowedProviders.length > 0
-				? config.allowedProviders
+				? [...new Set([
+						...config.allowedProviders,
+						...keys.filter((key) => config.allowedProviders.includes(quotaKeyProvider(key))),
+					])]
 				: [...new Set([
 						...(available ? available.map(m => m.provider) : catalog.map(m => m.model.provider)),
 						...config.subscriptionProviders,
-						...Object.keys(quota.providers),
-						...observed.keys(),
+						...keys,
 					])];
 		for (const provider of providersToCheck) {
 			const until = Math.max(loadProviderCooldown(provider), observed.get(provider) ?? 0);
@@ -457,6 +503,16 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			// A model declined by OMP cannot become usable by changing its effort.
 			pool = pool.filter((item) => item.key !== decision.chosen.modelKey);
 		}
+	};
+
+	/** True when OMP's own retry engine will move a failed turn on `modelKey` to a configured fallback. */
+	const ompChainCovers = (modelKey: string): boolean => {
+		const scope = pi.pi.settings;
+		if (RETRY_ENABLED?.get(scope) !== true || RETRY_MODEL_FALLBACK?.get(scope) !== true) return false;
+		const chains = RETRY_FALLBACK_CHAINS?.get(scope) as Record<string, readonly string[]> | undefined;
+		if (!chains) return false;
+		const provider = selectorProvider(modelKey);
+		return [modelKey, provider && `${provider}/*`, "default"].some((entry) => !!entry && (chains[entry]?.length ?? 0) > 0);
 	};
 
 	const recover = async (ctx: ExtensionContext, models: readonly DiscoveredModel[], from: string, reason: string) => {
@@ -746,21 +802,26 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				agyContext.noteTurnCompleted(sessionIdForReplay, turnModel, false);
 			}
 
+			const isPromptPolicy = PROMPT_POLICY.test(errMsg);
 			const isPolicyBlock =
+				isPromptPolicy ||
 				status === 400 ||
 				status === 403 ||
 				status === 404 ||
 				/unknown model|trains on request data|privacy|invalid_request_error|not enabled|model_not_found|permission|unsupported/i.test(
 					errMsg,
 				);
-			const isRateLimit = status === 429 || RATE_LIMIT.test(errMsg);
+			const isRateLimit = !isPromptPolicy && (status === 429 || RATE_LIMIT.test(errMsg));
 			const accountLimit = isRateLimit && ACCOUNT_LIMIT.test(errMsg);
 			const quarantineReason = isRateLimit || isPolicyBlock
 				? errMsg.slice(0, 140) || (isRateLimit ? "rate limited" : `HTTP ${status}`)
 				: undefined;
-			const quarantineMs = isRateLimit ? quotaResetDelay(errMsg) : undefined;
+			const quarantineMs = isPromptPolicy
+				? PROMPT_POLICY_QUARANTINE_MS
+				: isRateLimit ? quotaResetDelay(errMsg) : undefined;
 			if (accountLimit && quarantineMs !== undefined && turnModel?.provider) {
-				saveProviderCooldown(turnModel.provider, Date.now() + quarantineMs);
+				// Only the exhausted quota group backs off; sibling groups keep serving.
+				saveProviderCooldown(quotaKey(turnModel.provider, key.slice(key.indexOf("/") + 1)), Date.now() + quarantineMs);
 			}
 
 			telemetry = loadTelemetry();
@@ -774,9 +835,16 @@ export default function smartRouter(pi: ExtensionAPI): void {
 
 			// The child's native retry engine owns its ordered fallback chain.
 			if (!child) {
-				if (quarantineReason) {
+				// OMP walks `retry.fallbackChains` for this same failure right after turn_end. Switching here too
+				// makes OMP walk the chain of the router's pick instead, and two chains that point at each other
+				// ping-pong without end. Let OMP own in-turn recovery; the quarantine above steers the next route.
+				if (quarantineReason && !ompChainCovers(key)) {
 					const models = refreshCatalog(ctx, true);
-					if (canSwitch(ctx)) await recover(ctx, models, key, quarantineReason);
+					// Same-provider siblings share the moderation layer that just refused this prompt.
+					const otherProviders = isPromptPolicy && turnModel?.provider
+						? models.filter((m) => m.model.provider !== turnModel.provider)
+						: models;
+					if (canSwitch(ctx)) await recover(ctx, otherProviders.length > 0 ? otherProviders : models, key, quarantineReason);
 				}
 				void triggerQuotaRefresh();
 			}
@@ -917,7 +985,9 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			if (allowed && (!allowed.includes(key) || !models.some(m => m.key === key))) return false;
 			const provider = selectorProvider(key);
 			const free = models.find((m) => m.key === key)?.isFree ?? false;
-			return (!provider || free || (!exhausted.has(provider) && loadProviderCooldown(provider) <= now)) &&
+			const group = provider && quotaKey(provider, key.slice(provider.length + 1));
+			return (!provider || free || (!exhausted.has(provider) && !exhausted.has(group!) &&
+				loadProviderCooldown(provider) <= now)) &&
 				(telemetry[key]?.blockedUntil ?? 0) <= now;
 		});
 		const represented = new Set(usable.map(selectorProvider));
@@ -1087,7 +1157,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 					const now = Date.now();
 					const currentEntry = scanned.find((m) => m.key === current);
 					if ((telemetry[current]?.blockedUntil ?? 0) > now ||
-						(!currentEntry?.isFree && exhaustedProviders(now).has(ctx.model.provider))) {
+						(!currentEntry?.isFree && (currentEntry?.quotaExhausted || exhaustedProviders(now).has(ctx.model.provider)))) {
 						await recover(ctx, scanned, current, "current model unavailable after scan");
 					}
 				}
