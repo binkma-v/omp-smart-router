@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import { AA_REFRESH_MS, fetchAaSnapshot } from "./aa.ts";
 import { AA_SNAPSHOT_PATH, loadAaSnapshot, loadConfig, saveAaSnapshot } from "./storage.ts";
 import type { AaSnapshot } from "./types.ts";
+import { loadRates, RATE_REFRESH_MS, type RateSnapshot } from "./rates.ts";
 
 const CHECK_INTERVAL_MS = 15 * 60_000;
 const RETRY_DELAY_MS = 15 * 60_000;
@@ -21,6 +22,7 @@ export function parseBind(raw: string): { hostname: string; port: number } {
 export interface MirrorDeps {
 	getSnapshot: () => AaSnapshot;
 	ensureReady?: () => Promise<void>;
+	getRates?: () => Promise<RateSnapshot>;
 }
 
 /** Pure HTTP request handler serving read-only AA snapshot JSON and health status. */
@@ -30,6 +32,16 @@ export function createMirrorHandler(deps: MirrorDeps): (req: Request) => Promise
 			return new Response("Method Not Allowed\n", { status: 405, headers: { Allow: "GET, HEAD" } });
 		}
 		const pathname = new URL(req.url).pathname;
+		if (pathname === "/smart-router-rates.json" && deps.getRates) {
+			try {
+				const { fetchedAt, models } = await deps.getRates();
+				return new Response(req.method === "HEAD" ? null : JSON.stringify({ fetchedAt, models }), {
+					headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+				});
+			} catch {
+				return new Response(null, { status: 503 });
+			}
+		}
 		if (pathname === "/health") {
 			const snap = deps.getSnapshot();
 			const body = JSON.stringify({
@@ -146,8 +158,14 @@ function startMirror(): void {
 	};
 
 	syncFromDisk();
+	let rates: RateSnapshot | undefined;
 	const handler = createMirrorHandler({
 		getSnapshot: syncFromDisk,
+		// A public AA mirror must not implicitly publish model usage statistics.
+		getRates: process.argv.includes("--share-quota-rates") ? async () => {
+			if (!rates || Date.now() - rates.fetchedAt >= RATE_REFRESH_MS) rates = await loadRates();
+			return rates;
+		} : undefined,
 		ensureReady: () => refresh(false),
 	});
 

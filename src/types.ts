@@ -1,4 +1,6 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
+import type { QuotaBudget, TaskForecast } from "./budget.ts";
+import type { Calibration } from "./calibration.ts";
 
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 export type Difficulty = 1 | 2 | 3 | 4 | 5;
@@ -218,6 +220,7 @@ export interface GoAllowanceTable {
 
 export interface QuotaSnapshot {
 	updatedAt: number;
+	calibration?: { fetchedAt: number; models: Calibration; source: string };
 	providers: Record<string, ProviderQuotaState>;
 	/** OpenCode Go per-model allowance table, refreshed every few hours. */
 	allowances?: GoAllowanceTable;
@@ -239,6 +242,8 @@ export interface DiscoveredModel {
 	supportedEfforts: EffortLevel[];
 	telemetrySamples: number;
 	profile: ModelProfile;
+	referencePrice?: number;
+	budget?: QuotaBudget;
 	effectiveTps: number;
 	effectiveTtftMs: number;
 	recentErrorPenalty: number;
@@ -347,8 +352,7 @@ export interface RouterConfig {
 	/** Restrict routing to these providers; empty (default) allows every signed-in provider. */
 	allowedProviders: string[];
 	/**
-	 * Providers billed by a plan quota rather than per token. Their list prices are ignored;
-	 * token cost is quota weight x live quota pressure instead.
+	 * Providers billed by plan quota. List prices estimate relative burn, not dollar charges.
 	 */
 	subscriptionProviders: string[];
 	/** OpenCode Go plan: sets each model's monthly dollar allowance (default: "go"). */
@@ -359,6 +363,10 @@ export interface RouterConfig {
 	scanIntervalMs: number;
 	/** Background refresh interval for 5h/7d provider quota snapshots (ms). */
 	quotaRefreshIntervalMs: number;
+	/** Trusted same-account mirror. Without a URL, learn from the local broker DB. */
+	quotaCalibrationUrl?: string;
+	/** Maximum predicted share of a full 5h window for an automatic switch. */
+	maxTaskQuotaFraction?: number;
 	/**
 	 * Command printing `agy usage --json` for Antigravity group quotas. Unset: the newest
 	 * omp-managed `agy` on this host. Set it (e.g. an `ssh` command) when Antigravity is signed in
@@ -463,6 +471,7 @@ export interface CandidateEvaluation {
 	estimatedLatencySec: number;
 	/** List-price USD; 0 for free and subscription models. */
 	estimatedTokenCost: number;
+	forecast?: TaskForecast;
 	quotaPressure: number;
 	totalScore: number; // lower is better
 }

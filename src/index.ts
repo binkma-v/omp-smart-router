@@ -33,6 +33,8 @@ import {
 	trackQuotaUsage,
 } from "./quota.ts";
 import { chooseRoute, evaluateMidTaskEscalation, type RouteInput } from "./scorer.ts";
+import { loadRates, RATE_REFRESH_MS } from "./rates.ts";
+import { recordWorkload } from "./workload.ts";
 import {
 	CONFIG_PATH,
 	loadAaSnapshot,
@@ -40,6 +42,7 @@ import {
 	loadProviderCooldown,
 	loadQuotaSnapshot,
 	loadTelemetry,
+	loadWorkload,
 	patchConfig,
 	recordJudgeTelemetry,
 	recordTurnTelemetry,
@@ -47,6 +50,7 @@ import {
 	saveProviderCooldown,
 	saveQuotaSnapshot,
 	saveTelemetry,
+	saveWorkload,
 } from "./storage.ts";
 import {
 	type Classification,
@@ -172,6 +176,13 @@ function formatModelsTable(catalog: readonly DiscoveredModel[]): string {
 	return lines.join("\n");
 }
 
+function formatForecast(forecast: NonNullable<RouteDecision["chosen"]["forecast"]>): string {
+	const parts = [`~${forecast.requests} requests`, `$${forecast.listUsd.toFixed(3)} list equivalent`];
+	if (forecast.short !== undefined) parts.push(`5h ~${(100 * forecast.short).toFixed(1)}%`);
+	if (forecast.weekly !== undefined) parts.push(`7d ~${(100 * forecast.weekly).toFixed(1)}%`);
+	return `Task forecast: ${parts.join(" | ")}`;
+}
+
 function formatTrimSummary(stats: TrimStats): string {
 	const beforeK = `${(stats.beforeBytes / 1000).toFixed(1)}KB`;
 	const afterK = `${(stats.afterBytes / 1000).toFixed(1)}KB`;
@@ -260,6 +271,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	let config: RouterConfig = loadConfig();
 	let telemetry: TelemetryStore = loadTelemetry();
 	let quota: QuotaSnapshot = loadQuotaSnapshot();
+	let workload = loadWorkload();
 	let quotaRefreshInFlight: Promise<void> | undefined;
 	let aaSnapshot = loadAaSnapshot();
 	let aaRefreshInFlight: Promise<boolean> | undefined;
@@ -315,8 +327,18 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			// Force catalog rebuild on next turn so updated 5h/7d pressures & gateway models apply immediately.
 			lastScanAt = 0;
 		};
+		const ratesUrl = config.quotaCalibrationUrl;
+		const ratesDue = quota.calibration?.source !== (ratesUrl || "local") ||
+			Date.now() - quota.calibration.fetchedAt >= RATE_REFRESH_MS;
 		quotaRefreshInFlight = Promise.all([
 			fetchQuotaSnapshot(undefined, config.lowUsageHours).then(apply),
+			ratesDue ? loadRates(ratesUrl).then((calibration) => {
+				quota = { ...quota, calibration };
+				saveQuotaSnapshot(quota);
+				lastScanAt = 0;
+			}).catch(() => {
+				// A missing mirror or busy broker cannot block routing. Cached rates expire in the catalog.
+			}) : undefined,
 			antigravityDue
 				? fetchAntigravityQuota(config.antigravityUsageCommand, undefined, config.lowUsageHours).then(apply)
 				: undefined,
@@ -493,7 +515,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	const applyRoute = async (input: RouteInput, onDeclined: (decision: RouteDecision) => void) => {
 		let pool = input.catalog;
 		for (;;) {
-			const decision = chooseRoute({ ...input, catalog: pool });
+			const decision = chooseRoute({ ...input, catalog: pool, workload });
 			if (!decision) return;
 			if (!decision.switchedModel || await pi.setModel(decision.chosen.model)) {
 				if (decision.chosen.model.reasoning) pi.setThinkingLevel(decision.chosen.effort);
@@ -520,6 +542,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		const prior = lastDecision?.classification;
 		const fallback = await applyRoute({
 			catalog: models.filter((item) => item.key !== from),
+			completedTurns: taskState?.toolTurns,
 			classification: {
 				...prior,
 				difficulty: taskState?.currentDifficulty ?? prior?.difficulty ?? 3,
@@ -671,7 +694,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				: undefined;
 
 		const input: RouteInput = {
-			catalog: refreshCatalog(ctx), classification, stableScene,
+			catalog: refreshCatalog(ctx), classification, stableScene, workload,
 			currentModelKey: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 			currentEffort, contextTokens, requiresImages: hasImages, config,
 		};
@@ -895,6 +918,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		const effortBefore = pi.getThinkingLevel();
 		const escalatedDecision = await applyRoute({
 			catalog: models,
+			completedTurns: taskState.toolTurns,
 			classification: {
 				...lastDecision?.classification,
 				continued: true,
@@ -996,7 +1020,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		let firstFallback: RouteDecision["chosen"] | undefined;
 		for (;;) {
 			const route = chooseRoute({
-				catalog: pool,
+				catalog: pool, workload,
 				classification: {
 					difficulty, kind: prior?.kind ?? "code", outputScale: "m", domain,
 					expectedOutputTokens: OUTPUT_SCALE_TOKENS.m, classifierMs: 0, source: "heuristic",
@@ -1024,6 +1048,11 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	pi.on("agent_end", async (_event, ctx) => {
 		if (ctx.agent.kind === "sub" || !taskState?.active || !lastDecision) return;
 		taskState.active = false;
+		if (taskState.lastStopReason === "stop" && !taskState.verificationFailed) {
+			workload = loadWorkload();
+			recordWorkload(workload, taskState.kind, taskState.initialDifficulty, taskState.toolTurns);
+			saveWorkload(workload);
+		}
 		log({
 			t: "outcome",
 			session: ctx.sessionManager.getSessionId(),
@@ -1194,6 +1223,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 						formatDecisionSummary(decision, nextScene),
 						`INT: ${decision.chosen.intelligence} (${decision.chosen.intelligenceSource})`,
 						`Estimated success (prior): ${Math.round(decision.chosen.successPrior * 100)}% | failure penalty: ${decision.chosen.failurePenalty.toFixed(2)}`,
+						...(decision.chosen.forecast ? [formatForecast(decision.chosen.forecast)] : []),
 						`Dry run (${classification.source}, ${classification.classifierMs}ms):`,
 						decision.reason,
 						`re-prefill: ${decision.chosen.estimatedPrefillTokens} tok | est thinking: ${decision.chosen.estimatedThinkingTokens} tok | est latency: ${decision.chosen.estimatedLatencySec.toFixed(1)}s`,

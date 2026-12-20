@@ -25,7 +25,12 @@ import {
 	THINKING_TOKEN_RATIO,
 } from "./types.ts";
 
+import { forecastTask, referencePrice } from "./budget.ts";
+import { expectedRequests, type WorkloadHistory } from "./workload.ts";
+
 export interface RouteInput {
+	workload?: WorkloadHistory;
+	completedTurns?: number;
 	/** Keep a large session's incumbent only while it still clears this turn's requirements. */
 	stableScene?: boolean;
 	catalog: readonly DiscoveredModel[];
@@ -109,6 +114,7 @@ function evaluateCandidate(
 	minIntelligence: number,
 	requiredIntelligence: number,
 	greedy: boolean,
+	requests: number,
 ): CandidateEvaluation {
 	const { classification, currentModelKey, contextTokens, config } = input;
 	const isSameModel = item.key === currentModelKey;
@@ -124,8 +130,7 @@ function evaluateCandidate(
 	const prefillLatencySec =
 		estimatedPrefillTokens > 0 ? estimatedPrefillTokens / item.profile.prefillTps : 0;
 
-	// Plan-quota providers have no marginal dollar cost; their list prices would only
-	// double-count what quota pressure already charges.
+	// Subscription list prices estimate plan burn, never a dollar bill.
 	const billing: Billing = item.isFree
 		? "free"
 		: config.subscriptionProviders.includes(item.model.provider) ? "subscription" : "metered";
@@ -161,16 +166,21 @@ function evaluateCandidate(
 	const effectiveQuotaPressure = item.isFree ? 1.0 : item.quotaPressure;
 	// Subscription tokens are paid in quota: scarcer models and tighter windows cost more per token.
 	const quotaPerToken = item.profile.quotaWeight * effectiveQuotaPressure;
+	const price = metered ? referencePrice(item.model.cost) : item.referencePrice;
+	const forecast = !item.isFree && price
+		? forecastTask(item, contextTokens, isSameModel, totalGeneratedTokens, requests) : undefined;
 
 	const prefillRate = billing === "free" ? 0.45
-		: metered ? 1.0 + inputPricePerM * 0.25
-		: 1.0 + quotaPerToken * 0.25;
+		: forecast ? 1.0 : 1.0 + (metered ? inputPricePerM : quotaPerToken) * 0.25;
 	const prefillPenalty = (estimatedPrefillTokens / 12_000) * prefillRate;
 
-	const outputRate = billing === "free" ? 0
-		: metered ? 0.35 + outputPricePerM * 0.06
-		: 0.35 * quotaPerToken;
-	const outputPenalty = (totalGeneratedTokens / 2000) * outputRate;
+	// Use the same task horizon for both billing modes. 0.06 per $/M per
+	// 2,000 tokens is 30 score units per billed dollar.
+	const generatedUnits = totalGeneratedTokens / 2000;
+	const taskCost = metered
+		? 0.35 * generatedUnits * requests + 30 * (forecast?.listUsd ?? prefillCostUsd + outputCostUsd)
+		: forecast && price ? quotaPerToken * forecast.listUsd / price * 5
+		: item.isFree ? 0 : 0.35 * generatedUnits * quotaPerToken;
 
 	// Staying for the warm cache is an easy-turn preference; hard turns go by capability.
 	const longContextStayDiscount =
@@ -180,9 +190,11 @@ function evaluateCandidate(
 		LATENCY_WEIGHT_BY_DIFFICULTY[classification.difficulty];
 	const prefillTerm = prefillPenalty * config.weights.prefillToken *
 		CONTEXT_WEIGHT_BY_DIFFICULTY[classification.difficulty];
-	const outputTerm = outputPenalty * config.weights.outputToken;
-	const quotaTerm =
-		item.profile.quotaWeight * effectiveQuotaPressure * config.weights.quota * longContextStayDiscount;
+	// For priced subscriptions, replace the single-call output estimate with the entire
+	// workload in units of 200k reference tokens. Difficulty never discounts quota burn.
+	const outputTerm = taskCost * config.weights.outputToken;
+	const reserve = forecast ? Math.max(0, forecast.shareOfRemaining - 0.10) * 10 : 0;
+	const quotaTerm = (quotaPerToken * longContextStayDiscount + reserve) * config.weights.quota;
 
 	// Minimize expected loss. These are capability priors, not measured success rates.
 	const demand = classification.demand;
@@ -232,7 +244,8 @@ function evaluateCandidate(
 		estimatedPrefillTokens,
 		estimatedThinkingTokens,
 		estimatedLatencySec,
-		estimatedTokenCost: prefillCostUsd + outputCostUsd,
+		estimatedTokenCost: metered ? forecast?.listUsd ?? prefillCostUsd + outputCostUsd : 0,
+		forecast,
 		quotaPressure: effectiveQuotaPressure,
 		totalScore,
 	};
@@ -299,6 +312,9 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 
 	const holdingFollowUp = classification.continued && classification.holdCurrent;
 	const allCandidates: CandidateEvaluation[] = [];
+	const requests = Math.max(1, Math.round(expectedRequests(input.workload, classification.kind, classification.difficulty)) -
+		(input.completedTurns ?? 0));
+	const switchLimit = config.maxTaskQuotaFraction ?? 0.5;
 	for (const item of pool) {
 		// Quota that would otherwise expire unused buys one difficulty level more on that provider.
 		const greedy = !item.isFree && item.quotaPressure < GREEDY_PRESSURE && !classification.holdCurrent &&
@@ -323,7 +339,11 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 		}
 
 		for (const effort of efforts) {
-			allCandidates.push(evaluateCandidate(item, effort, input, minIntelligence, requiredIntelligence, greedy));
+			const candidate = evaluateCandidate(item, effort, input, minIntelligence, requiredIntelligence, greedy, requests);
+			const forecast = candidate.forecast;
+			if (forecast && !candidate.isSameModel &&
+				((forecast.short ?? 0) > switchLimit || forecast.shareOfRemaining >= 1)) continue;
+			allCandidates.push(candidate);
 		}
 	}
 
@@ -344,6 +364,11 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 		const maxQ = Math.max(...available.map((c) => c.intelligence));
 		eligible = available.filter((c) => c.intelligence >= maxQ - 2);
 	}
+
+	// Do not sacrifice the task's capability floor for a cheaper, inadequate model.
+	const highBurn = (c: CandidateEvaluation) => (c.forecast?.shareOfRemaining ?? 0) > 0.25;
+	const lowBurn = eligible.filter(c => !highBurn(c));
+	if (lowBurn.length) eligible = lowBurn;
 
 	// A free candidate that fits wins over paid cache savings, except when carrying
 	// on a hard task that has not stepped down. Hold-aside is handled separately.
@@ -383,7 +408,8 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 	let held: CandidateEvaluation | undefined;
 	if (!currentUnhealthy && (input.stableScene || classification.holdCurrent)) {
 		for (const candidate of available) {
-			if (!candidate.isSameModel || (input.stableScene && !qualifies(candidate))) continue;
+			if (!candidate.isSameModel || (input.stableScene && !qualifies(candidate)) ||
+				(lowBurn.length && highBurn(candidate))) continue;
 			if (holdingFollowUp && candidate.effort === input.currentEffort) {
 				held = candidate;
 				break;

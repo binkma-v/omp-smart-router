@@ -177,7 +177,9 @@ Zero config required. Put only the keys you want to override in `~/.omp/agent/sm
 | :--- | :--- | :--- |
 | `enabled` | `true` | Global router on/off switch |
 | `allowedProviders` | `[]` (all available) | Non-empty list restricts providers eligible for routing |
-| `subscriptionProviders` | `anthropic`, `openai-codex`, `antigravity-cli`, `opencode-go` | Estimate cost using plan quota pressure instead of list prices; remove a provider here if you use its metered credentials |
+| `subscriptionProviders` | `anthropic`, `openai-codex`, `antigravity-cli`, `opencode-go` | Estimate plan burn rather than a dollar bill; remove a provider here if you use its metered credentials |
+| `maxTaskQuotaFraction` | `0.5` | Maximum predicted share of the full 5h quota for an automatic switch when calibrated; not a runtime spending cap |
+| `quotaCalibrationUrl` | local broker | Trusted same-account mirror, e.g. `http://192.0.2.10:4001/smart-router-rates.json` |
 | `opencodeGoPlan` | `"go"` | OpenCode Go tier (`"go"`, `"go-plus"`, `"go-teams"`) for monthly allowance burn |
 | `classifierModels` | `[]` (auto) | Ordered judge model overrides |
 | `allowTrainingModels` | `false` | Allow `*-contributor` models that opt in to training |
@@ -254,7 +256,10 @@ flowchart LR
 <summary><b>Scoring</b> — capability, latency, cache, quota</summary>
 
 - **Expected cost per `(model, effort)`** combines four terms: failure risk, latency (weight scales `×1 → ×0.15` from `d1` to `d5`), cold re-prefill (`×1 → ×0.1`), and output + thinking tokens—so long contexts never block hard-task upgrades.
-- **Billing**: subscription providers pay `quotaWeight × 5h/7d pressure`; OpenCode Go factors monthly allowance burn and peak-hour multipliers; metered providers use list prices; free models have zero token cost.
+- **Billing**: subscription weights start with the list price per million tokens (10% input, 5% cache writes or input, 80% cache reads, 5% output) raised to 0.75. Missing prices use model profiles. OpenCode Go allowances and manual `quotaWeight` overrides take priority. Metered providers use list prices; free models have zero token cost.
+- **Task budgets**: `/router dryrun` shows projected requests, list-price equivalent and calibrated quota shares when known. Local successful tasks inform request counts by kind and difficulty. Forecasts include cold switches, repeated cache reads, tool input and generation. Above 10% of remaining quota, the penalty grows; above 25%, a lower-burn qualifying candidate takes priority. The router avoids switching into a model predicted to exhaust the remaining quota or exceed the task cap.
+- **Calibration**: hourly, the router reads 14 days of local broker history. It requires at least three consistent single-account, single-model intervals per window, skipping resets, saturated readings and ambiguous spend. Without reliable data it does not invent a quota percentage.
+- **Sharing**: on a trusted private network only, add `--share-quota-rates` to the `aa-mirror.ts` command and set `quotaCalibrationUrl` on clients sharing that subscription. This unauthenticated endpoint is off by default. It exposes model names, aggregate rates, sample counts and refresh time, not accounts, hosts, prompts or raw usage. Clients retain cached rates for up to 24 hours during outages.
 - **Spare quota**: a provider below `0.9` pressure routes `d2–d4` work one difficulty level higher.
 - **Subagents**: preserve healthy configured selectors first, route unconfigured `d1–d3` default/`task` children cheaply, and append one fallback per backup provider for omp's native retry.
 

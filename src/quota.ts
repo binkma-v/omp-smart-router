@@ -122,6 +122,7 @@ export function trackQuotaUsage(previous: QuotaSnapshot, next: QuotaSnapshot, qu
 			? { gatewayModelIds: next.gatewayModelIds, gatewayProviders: next.gatewayProviders }
 			: { gatewayModelIds: previous.gatewayModelIds, gatewayProviders: previous.gatewayProviders }),
 		allowances: next.allowances ?? previous.allowances,
+		calibration: next.calibration ?? previous.calibration,
 	};
 }
 

@@ -1,5 +1,6 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { ALLOWANCE_PROVIDER, allowanceQuotaWeight } from "./allowance.ts";
+import { modelBudget, priceWeight, referencePrice } from "./budget.ts";
 import { buildAaIndex, matchAaCapabilities } from "./aa.ts";
 import { computeProviderQuotaState, quotaKeyForModel } from "./quota.ts";
 import {
@@ -356,6 +357,8 @@ export function scanAvailableModels(
 
 		const free = config.modelOverrides[key]?.free ?? isFreeModel(model);
 		const profile = resolveProfile(model, free, config);
+		const price = !free && config.subscriptionProviders.includes(model.provider) ? referencePrice(model.cost) : undefined;
+		if (price && config.modelOverrides[key]?.quotaWeight === undefined) profile.quotaWeight = priceWeight(price);
 		const nativeInt = typeof model.int === "number" && Number.isFinite(model.int) && model.int >= 0
 			? model.int : undefined;
 
@@ -389,6 +392,7 @@ export function scanAvailableModels(
 			supportedEfforts: resolveSupportedEfforts(model),
 			telemetrySamples: stats?.samples ?? 0,
 			profile,
+			referencePrice: price,
 			effectiveTps,
 			effectiveTtftMs,
 			recentErrorPenalty: computeRecentErrorPenalty(stats, now),
@@ -420,15 +424,21 @@ export function updateQuotaPressure(
 			item.quotaExhausted = false;
 			continue;
 		}
-		// Per-model dollar allowance (and peak pricing) decides how scarce each model's tokens are.
-		const entry = item.model.provider === ALLOWANCE_PROVIDER ? snapshot.allowances?.models[item.model.id] : undefined;
-		if (entry && typeof config.modelOverrides[item.key]?.quotaWeight !== "number") {
-			item.profile.quotaWeight = allowanceQuotaWeight(entry, config.opencodeGoPlan, now) ?? item.profile.quotaWeight;
-		}
 		// A model group's own limits (e.g. Antigravity Gemini vs Claude/GPT) plus any provider-wide state.
 		const group = quotaKeyForModel(item.model.provider, item.model.id, states.keys());
 		const relevant = [states.get(group), group === item.model.provider ? undefined : states.get(item.model.provider)]
 			.filter((state) => state !== undefined);
+		const calibration = snapshot.calibration;
+		const rates = calibration && now - calibration.fetchedAt < 24 * 3_600_000 &&
+			calibration.source === (config.quotaCalibrationUrl || "local") && calibration.models[item.key];
+		item.budget = rates && item.referencePrice ? modelBudget(rates, relevant.flatMap(s => s.windows), now) : undefined;
+		if (config.modelOverrides[item.key]?.quotaWeight === undefined) {
+			// Explicit plan allowances (including peak prices) take precedence over estimates.
+			const entry = item.model.provider === ALLOWANCE_PROVIDER ? snapshot.allowances?.models[item.model.id] : undefined;
+			const allowance = entry && allowanceQuotaWeight(entry, config.opencodeGoPlan, now);
+			if (allowance !== undefined) item.profile.quotaWeight = allowance;
+			else if (item.referencePrice) item.profile.quotaWeight = priceWeight(item.referencePrice, item.budget);
+		}
 		item.quotaExhausted = relevant.some((state) => state.exhausted);
 		item.quotaPressure = relevant.length > 0 ? Math.max(...relevant.map((state) => state.pressureMultiplier)) : 1;
 	}

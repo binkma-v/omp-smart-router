@@ -42,6 +42,7 @@ export function describeCandidate(c: CandidateEvaluation) {
 		success: round(c.successPrior),
 		latencySec: round(c.estimatedLatencySec, 1),
 		quota: round(c.quotaPressure),
+		...(c.forecast && { forecast: c.forecast }),
 	};
 }
 

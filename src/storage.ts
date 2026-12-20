@@ -2,9 +2,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AA_REFRESH_MS } from "./aa.ts";
+import type { WorkloadHistory } from "./workload.ts";
 import { DEFAULT_TASK_PROFILES, type AaSnapshot, type QuotaSnapshot, type RouterConfig, type TelemetryEntry, type TelemetryStore } from "./types.ts";
 
 const AGENT_DIR = path.join(os.homedir(), ".omp", "agent");
+const WORKLOAD_PATH = path.join(AGENT_DIR, "smart-router-workload.json");
+export const BROKER_DB_PATH = path.join(AGENT_DIR, "agent.db");
 export const CONFIG_PATH = path.join(AGENT_DIR, "smart-router.json");
 export const TELEMETRY_PATH = path.join(AGENT_DIR, "smart-router-telemetry.json");
 export const QUOTA_PATH = path.join(AGENT_DIR, "smart-router-quota.json");
@@ -17,6 +20,7 @@ export const DEFAULT_CONFIG: RouterConfig = {
 	subscriptionProviders: ["anthropic", "openai-codex", "antigravity-cli", "opencode-go"],
 	opencodeGoPlan: "go",
 	decisionLog: true,
+	maxTaskQuotaFraction: 0.5,
 	scanIntervalMs: 10 * 60 * 1000, // rescan available & promotional free models every 10 min
 	quotaRefreshIntervalMs: 3 * 60 * 1000, // refresh 5h/7d usage windows every 3 min in background
 	classifierTimeoutMs: 4500,
@@ -126,6 +130,15 @@ export function patchConfig(patch: Partial<RouterConfig>): RouterConfig {
 	return loadConfig();
 }
 
+
+export function loadWorkload(): WorkloadHistory {
+	const raw = readJsonSafe<WorkloadHistory>(WORKLOAD_PATH);
+	return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+}
+
+export function saveWorkload(history: WorkloadHistory): void {
+	writeJsonAtomic(WORKLOAD_PATH, history);
+}
 
 export function loadTelemetry(): TelemetryStore {
 	const raw = readJsonSafe<TelemetryStore>(TELEMETRY_PATH);

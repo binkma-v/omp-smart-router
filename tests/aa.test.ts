@@ -8,6 +8,7 @@ import {
 	parseAaPage,
 } from "../src/aa.ts";
 import { createMirrorHandler, parseBind } from "../src/aa-mirror.ts";
+import { loadRates } from "../src/rates.ts";
 import { scanAvailableModels } from "../src/catalog.ts";
 import { DEFAULT_CONFIG } from "../src/storage.ts";
 import type { AaSnapshot } from "../src/types.ts";
@@ -196,6 +197,24 @@ describe("AA snapshot fetch and matching", () => {
 			.rejects.toThrow("AA snapshot HTTP 503");
 		await expect(fetchAaSnapshotFromUrl("http://bad/snap.json", (async () => ({ ok: true, status: 200, json: async () => ({ models: {} }) })) as never))
 			.rejects.toThrow("AA snapshot contained no valid models");
+	});
+
+	test("quota sharing is opt-in and imports only supported aggregate rates", async () => {
+		const url = "http://mirror/smart-router-rates.json";
+		const getSnapshot = () => ({ fetchedAt: 0, models: {} });
+		expect((await createMirrorHandler({ getSnapshot })(new Request(url))).status).toBe(404);
+		const short = { fractionPerUsd: 0.07, samples: 4 };
+		const handler = createMirrorHandler({
+			getSnapshot,
+			getRates: async () => ({ fetchedAt: Date.now(), source: "local", models: {
+				"provider/model": { short, weekly: { samples: 1, fractionPerUsd: -1 } },
+			} }),
+		});
+		const result = await loadRates(url, (async (u: string) => handler(new Request(u))) as never);
+		expect(result.models).toEqual({ "provider/model": { short } });
+		expect((await handler(new Request(url, { method: "POST" }))).status).toBe(405);
+		await expect(loadRates(url, (async () => Response.json({ fetchedAt: 0, models: {} })) as never))
+			.rejects.toThrow("stale");
 	});
 
 	test("aa-mirror handler serves snapshot + health, enforces GET/HEAD, and round-trips into fetchAaSnapshotFromUrl", async () => {

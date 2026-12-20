@@ -112,8 +112,10 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		const models = ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.10-astra"]
 			.map(id => fakeModel("openai-codex", id, { input: 8, output: 40 }));
 		const catalog = scanAvailableModels(models, DEFAULT_CONFIG, {});
-		expect(catalog.map(item => item.profile.quotaWeight)).toEqual([2.5, 2.5, 2.5, 2.5]);
-		for (const item of catalog) expect(item.profile.prefillTps).toBe(30_000);
+		for (const item of catalog) {
+			expect(item.profile.prefillTps).toBe(30_000);
+			expect(item.profile.quotaWeight).toBeCloseTo((0.15 * 8 + 0.8 * 0.8 + 0.05 * 40) ** 0.75);
+		}
 	});
 
 	test("prefers newer eligible versions only within the same provider, family and prices", () => {
@@ -287,16 +289,78 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(route(["low", "high"], false)).toBe("high");
 	});
 
-	test("list prices only count for metered providers; subscription tokens are paid in quota", () => {
+	test("list prices predict subscription burn without reporting a dollar bill", () => {
 		const route = (output: number, config = DEFAULT_CONFIG) => chooseRoute({
 			catalog: scanAvailableModels([fakeModel("anthropic", "claude-opus-5-5", { int: 59.1, input: output / 5, output })], config, {}),
 			classification: hardResearchTurn, contextTokens: 20_000, config,
 		})!.chosen;
 		expect(route(20)).toMatchObject({ billing: "subscription", estimatedTokenCost: 0 });
-		expect(route(200).totalScore).toBe(route(20).totalScore);
+		expect(route(200).totalScore).toBeGreaterThan(route(20).totalScore);
+		expect(route(200).forecast!.listUsd).toBeCloseTo(route(20).forecast!.listUsd * 10);
 		const metered = { ...DEFAULT_CONFIG, subscriptionProviders: [] };
 		expect(route(20, metered).billing).toBe("metered");
+		expect(route(20, metered).forecast?.requests).toBe(route(20).forecast!.requests);
+		expect(route(20, metered).estimatedTokenCost).toBe(route(20).forecast!.listUsd);
 		expect(route(200, metered).totalScore).toBeGreaterThan(route(20, metered).totalScore);
+	});
+
+	test("a cold long-context switch accounts for cached tool rounds and learned headroom", () => {
+		const now = 1_800_000_000_000;
+		const model = fakeModel("openai-codex", "gpt-6.3-astra", { int: 62, input: 8, output: 40, reasoning: false });
+		model.cost.cacheRead = 0.4;
+		const key = "openai-codex/gpt-6.3-astra";
+		const snapshot: QuotaSnapshot = {
+			updatedAt: now,
+			providers: { "openai-codex": computeProviderQuotaState("openai-codex", [
+				{ id: "5h", durationMs: 5 * HOUR_MS, usedFraction: 0.2, resetsAt: now + HOUR_MS },
+			], now, now) },
+			calibration: { source: "local", fetchedAt: now, models: { [key]: {
+				short: { fractionPerUsd: 0.08, samples: 5 }, weekly: { fractionPerUsd: 0.01, samples: 6 },
+			} } },
+		};
+		const catalog = scanAvailableModels([model], DEFAULT_CONFIG, {}, snapshot, now);
+		const input: RouteInput = {
+			catalog, config: DEFAULT_CONFIG, contextTokens: 166_000,
+			classification: { ...hardResearchTurn, expectedOutputTokens: 500 }, workload: { "research:5": 30 },
+		};
+		const cold = chooseRoute(input)!.chosen.forecast!;
+		const warm = chooseRoute({ ...input, currentModelKey: key })!.chosen.forecast!;
+		expect(cold.requests).toBe(30);
+		expect(cold.listUsd).toBeCloseTo((166000 * 8 + 29 * (166000 * 0.4 + 4000 * 8) + 30 * 500 * 40) / 1e6);
+		expect(cold.listUsd - warm.listUsd).toBeCloseTo(166000 * (8 - 0.4) / 1e6);
+		expect(cold.short).toBeCloseTo(cold.listUsd * 0.08);
+		expect(cold.shareOfRemaining).toBeCloseTo(cold.short! / 0.8);
+		expect(cold.weekly).toBeCloseTo(cold.listUsd * 0.01);
+		expect(chooseRoute({ ...input, completedTurns: 24 })!.chosen.forecast!.requests).toBe(6);
+		expect(chooseRoute({ ...input, config: { ...DEFAULT_CONFIG, maxTaskQuotaFraction: 0.3 } })).toBeUndefined();
+		const fallback = fakeModel("openai-codex", "gpt-6.2-sol", { int: 59, input: 2, output: 10 });
+		input.catalog = scanAvailableModels([model, fallback], DEFAULT_CONFIG, {}, snapshot, now);
+		expect(chooseRoute({ ...input, currentModelKey: key, stableScene: true })?.chosen.model.id).toBe(fallback.id);
+		snapshot.providers["openai-codex"]!.windows[0]!.usedFraction = 0.8;
+		input.catalog = scanAvailableModels([model], DEFAULT_CONFIG, {}, snapshot, now);
+		expect(chooseRoute(input)).toBeUndefined();
+		expect(chooseRoute({ ...input, contextTokens: 100, workload: { "research:5": 1 } })?.chosen.modelKey).toBe(key);
+	});
+
+	test("scarcity learns per model, without overriding manual weights or reusing stale rates", () => {
+		const now = 1_800_000_000_000;
+		const known = fakeModel("openai-codex", "gpt-6.2-sol", { int: 57 });
+		const next = fakeModel("openai-codex", "another", { int: 57 });
+		const key = "openai-codex/gpt-6.2-sol";
+		const snapshot: QuotaSnapshot = { updatedAt: now, providers: {}, calibration: {
+			fetchedAt: now, source: "local", models: { [key]: { short: { fractionPerUsd: 0.3, samples: 6 } } },
+		} };
+		const [learned, prior] = scanAvailableModels([known, next], DEFAULT_CONFIG, {}, snapshot, now);
+		expect(learned!.profile.quotaWeight).toBeGreaterThan(prior!.profile.quotaWeight);
+		const config = { ...DEFAULT_CONFIG, modelOverrides: { [key]: { quotaWeight: 0.7 } } };
+		expect(scanAvailableModels([known], config, {}, snapshot, now)[0]!.profile.quotaWeight).toBe(0.7);
+		for (const item of [
+			scanAvailableModels([known], DEFAULT_CONFIG, {}, snapshot, now + 2 * DAY_MS)[0]!,
+			scanAvailableModels([known], { ...DEFAULT_CONFIG, quotaCalibrationUrl: "http://other/" }, {}, snapshot, now)[0]!,
+		]) {
+			expect(item.profile.quotaWeight).toBe(prior!.profile.quotaWeight);
+			expect(item.budget).toBeUndefined();
+		}
 	});
 
 	test("subscription token cost scales with live quota pressure and output size", () => {
@@ -326,21 +390,24 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		expect(pick(5)).toBe("anthropic/deep");
 	});
 
-	test("the cost of re-sending a long context shrinks as the task gets harder", () => {
+	test("harder tasks discount switch latency and prefill waste but not actual quota burn", () => {
 		const catalog = scanAvailableModels([
 			fakeModel("anthropic", "current", { int: 60, efforts: ["xhigh"] }),
 			fakeModel("anthropic", "twin", { int: 60, efforts: ["xhigh"] }),
 		], DEFAULT_CONFIG, {});
-		const gap = (difficulty: 1 | 4) => {
+		const gap = (difficulty: 1 | 4, config = DEFAULT_CONFIG) => {
 			const decision = chooseRoute({
 				catalog, classification: { ...hardResearchTurn, difficulty }, currentModelKey: "anthropic/current",
-				contextTokens: 300_000, config: DEFAULT_CONFIG,
+				contextTokens: 300_000, config,
 			})!;
 			const twin = decision.alternatives.find((c) => c.modelKey === "anthropic/twin")!;
 			return twin.totalScore - decision.chosen.totalScore;
 		};
+		const prefillOnly = { ...DEFAULT_CONFIG, weights: { ...DEFAULT_CONFIG.weights, outputToken: 0 } };
 		expect(gap(1)).toBeGreaterThan(10);
-		expect(gap(4)).toBeLessThan(gap(1) * 0.2);
+		expect(gap(4, prefillOnly)).toBeLessThan(gap(1, prefillOnly) * 0.2);
+		expect(gap(4) - gap(4, prefillOnly)).toBeCloseTo(gap(1) - gap(1, prefillOnly));
+		expect(gap(4)).toBeGreaterThan(gap(4, prefillOnly));
 	});
 
 	test("quota that would expire unused buys one difficulty level more on that provider", () => {

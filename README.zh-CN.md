@@ -189,6 +189,8 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 | `midTaskEscalation` | 3 轮简单任务 · 2 次工具报错 · 增长 14k · 每条请求 1 次 | 中途升级触发阈值 |
 | `antigravityReplay` | 开启 · 135 KB 上限 · 保留近 3 轮 | Antigravity ACP 150 KB 重放的裁剪与远期摘要配置 |
 | `weights` | latency `1.0` · prefill `1.4` · output `0.9` · quota `0.75` | 综合成本项权重 |
+| `maxTaskQuotaFraction` | `0.5` | 有可靠校准时，自动切换允许单个任务预计占用的 5 小时总额度比例上限；不是运行中强制停机的限额 |
+| `quotaCalibrationUrl` | 本机 broker | 与本机共用订阅的可信镜像地址，如 `http://192.0.2.10:4001/smart-router-rates.json` |
 | `aa` | `{ refreshIntervalMs: 86400000 }` | `apiKey`（或 `$AA_API_KEY`）、`snapshotUrl`（或 `$AA_SNAPSHOT_URL`，优先级更高）、`refreshIntervalMs` |
 | `taskProfiles` | 内置 7 个场景 | 按场景部分覆盖各 AA 维度权重 |
 | `capabilityBlend` | `0.35` | AA 相对偏差折算到 OMP 智力分的系数（总调整封顶 `±12`） |
@@ -254,7 +256,10 @@ flowchart LR
 <summary><b>打分</b> — 能力、延迟、缓存与额度</summary>
 
 - **每个 `(模型, effort)` 组合的预期成本**由四项构成：失败风险、延迟（权重从 `d1` 到 `d5` 由 `×1` 降至 `×0.15`）、切模重算 prefill（`×1` 降至 `×0.1`）以及输出与思考 token——确保长上下文不会阻碍难题升档。
-- **计价方式**：订阅渠道按 `quotaWeight × 5h/7d 压力` 计费；OpenCode Go 叠加月度消耗与峰谷倍率；按量渠道用标价；免费模型不计 token 成本。
+- **计价方式**：订阅模型按标价估算相对消耗，不作为实际账单。默认按 10% 输入、5% 缓存写入（无单独写价时按输入价）、80% 缓存读取、5% 输出估算每百万 token 成本，再取 0.75 次幂。缺少标价时回退到模型档位；OpenCode Go 套餐和手动 `quotaWeight` 优先。按量渠道用标价，免费模型不计 token 成本。
+- **任务预算**：`/router dryrun` 显示预计请求数、等价标价和有依据的额度占比。请求数按任务种类和难度从本机成功任务学习。切模时估算一次冷启动及后续多轮缓存读取、工具输入和输出。预计占剩余额度超过 10% 时加重惩罚，超过 25% 时优先选择能胜任且消耗更低的模型；预计耗尽余量或超过单任务上限时不自动切入。
+- **实际消耗校准**：默认每小时从本机 broker 读取近 14 天的单账号、单模型记录。每个窗口至少需要 3 个一致样本；跨重置、封顶、混用等不可靠区间不用于校准。无可信数据时只用标价，不猜测剩余额度能支持多少请求。
+- **多机共享**：在可信内网给 `aa-mirror.ts` 启动命令加 `--share-quota-rates`，同一订阅的客户端设置 `quotaCalibrationUrl`。此接口默认关闭；启用后无需认证即可读取模型名、校准系数、样本数和更新时间，不共享账号、机器、对话或用量明细。镜像不可达时最多沿用 24 小时内缓存的系数。
 - **额度富余**：渠道压力低于 `0.9` 时，`d2–d4` 任务自动升一档。
 - **子任务**：优先保留健康的已配置模型，`d1–d3` 的默认/`task` 子任务优先走低成本模型，并为 omp 原生重试附加跨渠道备选。
 
