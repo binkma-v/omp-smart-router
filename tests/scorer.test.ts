@@ -108,6 +108,31 @@ const hardResearchTurn: Classification = {
 };
 
 describe("omp-smart-router catalog, quota & scorer", () => {
+	test("GPT-6 Astra minor releases use the Astra profile instead of the price fallback", () => {
+		const models = ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.10-astra"]
+			.map(id => fakeModel("openai-codex", id, { input: 8, output: 40 }));
+		const catalog = scanAvailableModels(models, DEFAULT_CONFIG, {});
+		expect(catalog.map(item => item.profile.quotaWeight)).toEqual([2.5, 2.5, 2.5, 2.5]);
+		for (const item of catalog) expect(item.profile.prefillTps).toBe(30_000);
+	});
+
+	test("prefers newer eligible versions only within the same provider, family and prices", () => {
+		const old = fakeModel("openai-codex", "gpt-6.2-astra", { int: 62, input: 8, output: 40 });
+		const newer = fakeModel("openai-codex", "gpt-6.3-astra", { int: 59, input: 8, output: 40 });
+		const sol = fakeModel("openai-codex", "gpt-6.2-sol", { int: 62, input: 8, output: 40 });
+		const route = (models: Model<Api>[]) => chooseRoute({
+			catalog: scanAvailableModels(models, DEFAULT_CONFIG, {}),
+			classification: hardResearchTurn, contextTokens: 0, config: DEFAULT_CONFIG,
+		});
+		expect(route([old, newer])?.chosen.model.id).toBe("gpt-6.3-astra");
+		expect(route([old, { ...newer, cost: { ...newer.cost, output: 41 } }])?.chosen.model.id).toBe("gpt-6.2-astra");
+		expect(route([old, { ...newer, provider: "other" }])?.chosen.model.id).toBe("gpt-6.2-astra");
+		expect(route([old, { ...newer, contextWindow: 1000 }])?.chosen.model.id).toBe("gpt-6.2-astra");
+		expect(route([sol, newer])?.chosen.model.id).toBe("gpt-6.2-sol");
+		const oldSol = fakeModel("openai-codex", "gpt-6.1-sol", { int: 62, input: 2, output: 10 });
+		const newSol = fakeModel("openai-codex", "gpt-6.2-sol", { int: 59, input: 2, output: 10 });
+		expect(route([oldSol, newSol])?.chosen.model.id).toBe("gpt-6.2-sol");
+	});
 	test("a d3 reading task outgrows Muse on the third tool turn despite the warm cache", () => {
 		const state = {
 			active: true, initialDifficulty: 3, currentDifficulty: 3, kind: "research",

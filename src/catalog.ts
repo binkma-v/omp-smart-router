@@ -58,7 +58,7 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 		},
 	},
 	{
-		match: /gpt-6-astra/i,
+		match: /gpt-6(?:\.\d+)?-astra/i,
 		profile: {
 			baseTps: 48,
 			baseTtftMs: 1900,
