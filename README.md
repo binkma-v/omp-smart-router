@@ -54,7 +54,7 @@ An extension for [omp](https://github.com/can1357/oh-my-pi) that automatically c
 
 ```text
 # Normal route
-router: d4 · auto/code/execution ↪ · keep-cache · claude-opus-5-5:high (frontier)
+router: d4 · auto/code/execution ↪ · keep-cache · anthropic/claude-opus-5-5:high (frontier)
         │    │    │    │         │   │             └─ chosen model:effort (tier)
         │    │    │    │         │   └─ stayed on the current model to protect the cache
         │    │    │    │         └─ continuing previous task
@@ -64,8 +64,8 @@ router: d4 · auto/code/execution ↪ · keep-cache · claude-opus-5-5:high (fro
         └─ rated difficulty (d1–d5)
 
 # Mid-task escalation / failover (difficulty & scene are preserved, never overwritten)
-router: d4 · manual/writing/analysis ↪ · escalated (tool_errors) · claude-opus-5-5:high (frontier)
-router: d3 · auto/code/analysis · recovered · claude-opus-5-5:medium (frontier)
+router: d4 · manual/writing/analysis ↪ · escalated (tool_errors) · anthropic/claude-opus-5-5:high (frontier)
+router: d3 · auto/code/analysis · recovered · anthropic/claude-opus-5-5:medium (frontier)
 ```
 
 ---

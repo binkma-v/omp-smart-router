@@ -54,7 +54,7 @@
 
 ```text
 # 正常路由
-router: d4 · auto/code/execution ↪ · keep-cache · claude-opus-5-5:high (frontier)
+router: d4 · auto/code/execution ↪ · keep-cache · anthropic/claude-opus-5-5:high (frontier)
         │    │    │    │         │   │             └─ 当前模型:思考强度 (档位)
         │    │    │    │         │   └─ 保持当前模型以保护缓存，不代表实际命中
         │    │    │    │         └─ 续接上一任务
@@ -64,8 +64,8 @@ router: d4 · auto/code/execution ↪ · keep-cache · claude-opus-5-5:high (fro
         └─ 当前难度 (d1–d5)
 
 # 中途升级 / 故障恢复（完整保留难度与场景，不覆盖）
-router: d4 · manual/writing/analysis ↪ · escalated (tool_errors) · claude-opus-5-5:high (frontier)
-router: d3 · auto/code/analysis · recovered · claude-opus-5-5:medium (frontier)
+router: d4 · manual/writing/analysis ↪ · escalated (tool_errors) · anthropic/claude-opus-5-5:high (frontier)
+router: d3 · auto/code/analysis · recovered · anthropic/claude-opus-5-5:medium (frontier)
 ```
 
 ---

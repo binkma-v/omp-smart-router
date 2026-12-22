@@ -265,16 +265,16 @@ function buildReason(
 
 	if (!switchedModel) {
 		if (keptCache && contextTokens >= input.config.cacheKeepContextTokens) {
-			return `d${classification.difficulty} (${classification.kind}), ctx ${ctxK}: kept KV cache on ${chosen.model.id} with effort=${chosen.effort}${qNote}`;
+			return `d${classification.difficulty} (${classification.kind}), ctx ${ctxK}: kept KV cache on ${chosen.modelKey} with effort=${chosen.effort}${qNote}`;
 		}
-		return `d${classification.difficulty} (${classification.kind}), ctx ${ctxK}: stayed on ${chosen.model.id}:${chosen.effort} (${tag}${qNote})`;
+		return `d${classification.difficulty} (${classification.kind}), ctx ${ctxK}: stayed on ${chosen.modelKey}:${chosen.effort} (${tag}${qNote})`;
 	}
 
 	if (classification.difficulty >= 4) {
-		return `d${classification.difficulty} (${classification.kind}): escalated to ${chosen.model.id}:${chosen.effort} (Q=${chosen.intelligence}, ~${chosen.estimatedLatencySec.toFixed(1)}s${qNote})`;
+		return `d${classification.difficulty} (${classification.kind}): escalated to ${chosen.modelKey}:${chosen.effort} (Q=${chosen.intelligence}, ~${chosen.estimatedLatencySec.toFixed(1)}s${qNote})`;
 	}
 
-	return `d${classification.difficulty} (${classification.kind}), ctx ${ctxK}: routed to ${chosen.model.id}:${chosen.effort} (${tag}, ~${chosen.estimatedLatencySec.toFixed(1)}s${qNote})`;
+	return `d${classification.difficulty} (${classification.kind}), ctx ${ctxK}: routed to ${chosen.modelKey}:${chosen.effort} (${tag}, ~${chosen.estimatedLatencySec.toFixed(1)}s${qNote})`;
 }
 
 // Compare only explicitly versioned siblings from the same provider with identical prices.
