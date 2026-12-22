@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { scanAvailableModels } from "../src/catalog.ts";
-import { computeProviderQuotaState, detectGateway, parseAntigravityUsage, trackQuotaUsage } from "../src/quota.ts";
+import { computeProviderQuotaState, detectGateway, parseAntigravityUsage, parseUsageReports, quotaKeyForModel, trackQuotaUsage } from "../src/quota.ts";
 import { capabilityDelta, chooseRoute, evaluateMidTaskEscalation, type RouteInput } from "../src/scorer.ts";
 import { DEFAULT_CONFIG } from "../src/storage.ts";
 import type { Classification, QuotaSnapshot, TelemetryStore } from "../src/types.ts";
@@ -649,6 +649,79 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 			{},
 		).map((m) => m.key);
 		expect(narrow).toEqual(["anthropic/claude-opus-5-5"]);
+	});
+
+	test("a zero price omp could not determine is not treated as free", () => {
+		const isFree = (pricingStatus: string | undefined) => {
+			const model = { ...fakeModel("cursor", "claude-opus-5-6", { int: 65, input: 0, output: 0 }), pricingStatus };
+			return scanAvailableModels([model], DEFAULT_CONFIG, {})[0]!.isFree;
+		};
+		for (const status of ["unknown", "variable", "included"]) expect(isFree(status)).toBe(false);
+		for (const status of ["free", undefined]) expect(isFree(status)).toBe(true);
+	});
+
+	describe("Cursor third-party models", () => {
+		const config = { ...DEFAULT_CONFIG, subscriptionProviders: ["anthropic", "cursor"] };
+		const opus = (provider: string, price = 5) =>
+			fakeModel(provider, "claude-opus-5-6", { int: 65, input: price, output: price * 5 });
+		const hard: Classification = { ...easyTurn, difficulty: 4 };
+		const route = (models: Model<Api>[], currentModelKey?: string) => chooseRoute({
+			catalog: scanAvailableModels(models, config, {}), config, classification: hard,
+			contextTokens: 1_000, currentModelKey,
+		})!.chosen;
+
+		test("yield to a qualifying subscription model, even as the incumbent", () => {
+			const models = [opus("cursor"), opus("anthropic")];
+			expect(route(models).model.provider).toBe("anthropic");
+			expect(route(models, "cursor/claude-opus-5-6").model.provider).toBe("anthropic");
+		});
+
+		test("do not replace a subscription model that only misses the raised surplus-quota bar", () => {
+			const sol = fakeModel("openai-codex", "gpt-6.2-sol", { int: 54 });
+			const catalog = scanAvailableModels([opus("cursor"), sol],
+				{ ...config, subscriptionProviders: ["openai-codex", "cursor"] }, {});
+			catalog.find((m) => m.model.provider === "openai-codex")!.quotaPressure = 0.5;
+			const decision = chooseRoute({ catalog, config, classification: hard, contextTokens: 1_000 });
+			expect(decision?.chosen.model.provider).toBe("openai-codex");
+		});
+
+		test("back up an exhausted subscription", () => {
+			const catalog = scanAvailableModels([opus("cursor"), opus("anthropic")], config, {});
+			catalog.find((m) => m.model.provider === "anthropic")!.quotaExhausted = true;
+			const decision = chooseRoute({ catalog, config, classification: hard, contextTokens: 1_000 });
+			expect(decision?.chosen.model.provider).toBe("cursor");
+		});
+
+		test("serve when nothing included qualifies, billed as metered", () => {
+			const weak = fakeModel("anthropic", "claude-haiku-5-5", { int: 34 });
+			expect(route([weak, opus("cursor")])).toMatchObject({ billing: "metered", modelKey: "cursor/claude-opus-5-6" });
+		});
+
+		test("borrow a price when omp has none; first-party models stay included", () => {
+			const unpriced = (id: string) => ({ ...fakeModel("cursor", id, { input: 0, output: 0 }), pricingStatus: "unknown" });
+			const catalog = scanAvailableModels(
+				[unpriced("claude-opus-5-6-1m-fast"), unpriced("mystery"), unpriced("grok-4.7"), opus("anthropic")],
+				{ ...config, modelOverrides: { "cursor/grok-4.7": { free: false } } }, {},
+			);
+			const byId = (id: string) => catalog.find((m) => m.model.id === id && m.model.provider === "cursor")!;
+			expect(byId("claude-opus-5-6-1m-fast").cost.input).toBe(5);
+			expect(byId("mystery").cost.input).toBeGreaterThan(0);
+			expect(byId("grok-4.7").payPerUse).toBe(false);
+		});
+
+		test("track the two usage pools separately", () => {
+			const limit = (id: string, usedFraction: number) =>
+				({ id: `cursor:usd:individual-${id}`, window: { id: "monthly" }, amount: { usedFraction } });
+			const next = parseUsageReports(JSON.stringify({
+				reports: [{ provider: "cursor", limits: [limit("auto", 0), limit("api", 1)] }],
+			}))!;
+			const stale = { updatedAt: 0, providers: { cursor: computeProviderQuotaState("cursor", [], 0) } };
+			const { providers } = trackQuotaUsage(stale, next);
+			const state = (id: string) => providers[quotaKeyForModel("cursor", id, Object.keys(providers))];
+			expect(state("grok-4.7")?.exhausted).toBe(false);
+			expect(state("claude-opus-5-6")?.exhausted).toBe(true);
+			expect(providers.cursor).toBeUndefined();
+		});
 	});
 
 	test("a free override makes a priced promo model count as free", () => {

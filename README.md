@@ -261,6 +261,7 @@ flowchart LR
 - **Calibration**: hourly, the router reads 14 days of local broker history. It requires at least three consistent single-account, single-model intervals per window, skipping resets, saturated readings and ambiguous spend. Without reliable data it does not invent a quota percentage.
 - **Sharing**: on a trusted private network only, add `--share-quota-rates` to the `aa-mirror.ts` command and set `quotaCalibrationUrl` on clients sharing that subscription. This unauthenticated endpoint is off by default. It exposes model names, aggregate rates, sample counts and refresh time, not accounts, hosts, prompts or raw usage. Clients retain cached rates for up to 24 hours during outages.
 - **Spare quota**: a provider below `0.9` pressure routes `d2–d4` work one difficulty level higher.
+- **Cursor**: Grok, Composer and Auto count as plan quota; every other Cursor model is billed at list price (borrowed from the same model on another provider when omp has none) and is used only when no free or subscription model qualifies. The two usage pools are tracked separately.
 - **Subagents**: preserve healthy configured selectors first, route unconfigured `d1–d3` default/`task` children cheaply, and append one fallback per backup provider for omp's native retry.
 
 </details>

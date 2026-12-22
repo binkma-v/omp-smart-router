@@ -13,6 +13,7 @@ const EXHAUSTED_THRESHOLD = 0.96;
 const MODELS_YML_PATH = path.join(os.homedir(), ".omp", "agent", "models.yml");
 const AGY_BIN_DIR = path.join(os.homedir(), ".omp", "antigravity-cli", "bin");
 export const ANTIGRAVITY_PROVIDER = "antigravity-cli";
+const CURSOR_PROVIDER = "cursor";
 const GROUP_FILLER: Record<string, true> = { and: true, model: true, models: true };
 
 interface AgyUsageBucket {
@@ -113,6 +114,8 @@ export function trackQuotaUsage(previous: QuotaSnapshot, next: QuotaSnapshot, qu
 			return { ...w, samples };
 		});
 		providers[provider] = computeProviderQuotaState(provider, windows, state.fetchedAt, Date.now(), quiet);
+		// A provider now reported per pool supersedes its cached provider-wide entry.
+		if (provider !== quotaKeyProvider(provider)) delete providers[quotaKeyProvider(provider)];
 	}
 	return {
 		...next,
@@ -265,12 +268,24 @@ export function computeProviderQuotaState(
  * Falls back to the provider-wide key.
  */
 export function quotaKeyForModel(provider: string, modelId: string, keys: Iterable<string>): string {
+	if (provider === CURSOR_PROVIDER) {
+		const key = `${provider}:${isCursorThirdParty(provider, modelId) ? "third-party" : "first-party"}`;
+		for (const known of keys) if (known === key) return key;
+		return provider;
+	}
 	const id = modelId.toLowerCase();
 	const prefix = `${provider}:`;
 	for (const key of keys) {
 		if (key.startsWith(prefix) && key.slice(prefix.length).split("+").some((token) => id.includes(token))) return key;
 	}
 	return provider;
+}
+
+// Grok, Composer and Auto draw from Cursor's own pool; every other model is billed at list price.
+const CURSOR_FIRST_PARTY = /grok|composer|^default$/i;
+
+export function isCursorThirdParty(provider: string, modelId: string): boolean {
+	return provider === CURSOR_PROVIDER && !CURSOR_FIRST_PARTY.test(modelId);
 }
 
 /** Provider of a quota key (`antigravity-cli:gemini` -> `antigravity-cli`). */
@@ -351,11 +366,16 @@ export function parseUsageReports(rawJson: string, now = Date.now(), quiet?: Low
 		for (const report of parsed.reports) {
 			if (!report.provider || !Array.isArray(report.limits)) continue;
 
-			const windows: QuotaWindowSnapshot[] = [];
+			const pools = new Map<string, QuotaWindowSnapshot[]>();
 			for (const lim of report.limits) {
 				const used = lim.amount?.usedFraction;
 				if (typeof used !== "number" || !Number.isFinite(used)) continue;
 				const winId = lim.window?.id ?? lim.id ?? "window";
+				// Cursor's two pools share a window id and only differ by limit id.
+				const key = report.provider !== CURSOR_PROVIDER ? report.provider
+					: `${report.provider}:${lim.id?.endsWith("-api") ? "third-party" : "first-party"}`;
+				const windows = pools.get(key) ?? [];
+				pools.set(key, windows);
 				windows.push({
 					id: winId,
 					usedFraction: used,
@@ -365,13 +385,9 @@ export function parseUsageReports(rawJson: string, now = Date.now(), quiet?: Low
 				});
 			}
 
-			providers[report.provider] = computeProviderQuotaState(
-				report.provider,
-				windows,
-				report.fetchedAt ?? now,
-				now,
-				quiet,
-			);
+			for (const [key, windows] of pools) {
+				providers[key] = computeProviderQuotaState(key, windows, report.fetchedAt ?? now, now, quiet);
+			}
 		}
 
 		return {
@@ -521,6 +537,8 @@ export function formatQuotaReport(
 	for (const provider of allowedProviders) {
 		const state = snapshot.providers[provider];
 		if (!state) {
+			// Reported per pool instead (`cursor:first-party`), and those keys are listed themselves.
+			if (Object.keys(snapshot.providers).some((key) => key.startsWith(`${provider}:`))) continue;
 			lines.push(`  ${provider.padEnd(22)} unavailable -> neutral 1.00x (rate-limit backoff still active)`);
 		} else {
 			const fresh = computeProviderQuotaState(provider, state.windows, state.fetchedAt, now, quiet);
