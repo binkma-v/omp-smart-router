@@ -172,7 +172,7 @@ export function rankJudges(catalog: readonly DiscoveredModel[], config: RouterCo
 		.filter((m): m is DiscoveredModel => m !== undefined && usable(m));
 	const cost = (m: DiscoveredModel) => expectedJudgeSec(m) + m.profile.quotaWeight * (m.isFree ? 1 : m.quotaPressure);
 	const rated = (m: DiscoveredModel) => m.intelligenceSource !== "estimate" && m.intelligence >= JUDGE_MIN_INTELLIGENCE;
-	const rest = catalog.filter((m) => usable(m) && !manual.includes(m)).sort((a, b) => cost(a) - cost(b));
+	const rest = catalog.filter((m) => usable(m) && !manual.includes(m)).sort((a, b) => Number(a.payPerUse) - Number(b.payPerUse) || cost(a) - cost(b));
 	// Unrated or weaker models only as a last resort, so routing never loses its judge.
 	return [...manual, ...rest.filter(rated), ...rest.filter((m) => !rated(m))];
 }

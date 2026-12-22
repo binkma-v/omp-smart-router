@@ -44,7 +44,7 @@ export interface TaskForecast {
 
 /** A cold switch rebuilds the prefix once. Subsequent requests read it plus new tool input. */
 export function forecastTask(item: DiscoveredModel, context: number, warm: boolean, generated: number, requests: number): TaskForecast {
-	const { cost, contextWindow } = item.model;
+	const { cost, model: { contextWindow } } = item;
 	const long = cost.longContext;
 	const rate = long && context > long.inputThreshold ? long : cost;
 	const input = rate.input ?? cost.input;

@@ -239,6 +239,10 @@ export interface DiscoveredModel {
 	key: string; // `${provider}/${id}`
 	model: Model<Api>;
 	isFree: boolean;
+	/** Drawn down at API list price (Cursor third-party models), even on a subscription provider. */
+	payPerUse: boolean;
+	/** Price used for scoring: the model's own, or a stand-in when a pay-per-use model has none. */
+	cost: Model<Api>["cost"];
 	supportedEfforts: EffortLevel[];
 	telemetrySamples: number;
 	profile: ModelProfile;

@@ -2,7 +2,7 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { ALLOWANCE_PROVIDER, allowanceQuotaWeight } from "./allowance.ts";
 import { modelBudget, priceWeight, referencePrice } from "./budget.ts";
 import { buildAaIndex, matchAaCapabilities } from "./aa.ts";
-import { computeProviderQuotaState, quotaKeyForModel } from "./quota.ts";
+import { computeProviderQuotaState, isCursorThirdParty, quotaKeyForModel } from "./quota.ts";
 import {
 	type AaSnapshot,
 	type DiscoveredModel,
@@ -217,7 +217,22 @@ const PROFILE_RULES: readonly ProfileRule[] = [
 
 export function isFreeModel(model: Model<Api>): boolean {
 	const zeroPrice = (model.cost?.input ?? 1) === 0 && (model.cost?.output ?? 1) === 0;
-	return zeroPrice || FREE_NAME_PATTERN.test(model.id);
+	// omp also reports zero when it has no price (e.g. Cursor); that is not the same as free.
+	const status = (model as { pricingStatus?: string }).pricingStatus;
+	const unpriced = status === "unknown" || status === "variable" || status === "included";
+	return (zeroPrice && !unpriced) || FREE_NAME_PATTERN.test(model.id);
+}
+
+// Stand-in for a pay-per-use model no provider prices: assume an expensive one rather than $0.
+const UNKNOWN_PRICE = { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 };
+
+/** Price of the same model elsewhere in the registry, ignoring `-1m` / `-fast` variants if needed. */
+function borrowedPrice(model: Model<Api>, models: readonly Model<Api>[]): Model<Api>["cost"] {
+	for (const id of [model.id, model.id.replace(/(-1m)?(-fast)?$/, "")]) {
+		const donor = models.find((m) => m.id === id && referencePrice(m.cost) !== undefined);
+		if (donor) return donor.cost;
+	}
+	return UNKNOWN_PRICE;
 }
 
 export function isChatEligibleModel(model: Model<Api>): boolean {
@@ -357,7 +372,9 @@ export function scanAvailableModels(
 
 		const free = config.modelOverrides[key]?.free ?? isFreeModel(model);
 		const profile = resolveProfile(model, free, config);
-		const price = !free && config.subscriptionProviders.includes(model.provider) ? referencePrice(model.cost) : undefined;
+		const payPerUse = !free && isCursorThirdParty(model.provider, model.id);
+		const cost = payPerUse && referencePrice(model.cost) === undefined ? borrowedPrice(model, models) : model.cost;
+		const price = !free && !payPerUse && config.subscriptionProviders.includes(model.provider) ? referencePrice(model.cost) : undefined;
 		if (price && config.modelOverrides[key]?.quotaWeight === undefined) profile.quotaWeight = priceWeight(price);
 		const nativeInt = typeof model.int === "number" && Number.isFinite(model.int) && model.int >= 0
 			? model.int : undefined;
@@ -389,6 +406,8 @@ export function scanAvailableModels(
 			capabilities: capabilities && Object.keys(capabilities).length ? capabilities : undefined,
 			model,
 			isFree: free,
+			payPerUse,
+			cost,
 			supportedEfforts: resolveSupportedEfforts(model),
 			telemetrySamples: stats?.samples ?? 0,
 			profile,

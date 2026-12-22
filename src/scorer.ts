@@ -133,11 +133,11 @@ function evaluateCandidate(
 	// Subscription list prices estimate plan burn, never a dollar bill.
 	const billing: Billing = item.isFree
 		? "free"
-		: config.subscriptionProviders.includes(item.model.provider) ? "subscription" : "metered";
+		: !item.payPerUse && config.subscriptionProviders.includes(item.model.provider) ? "subscription" : "metered";
 	const metered = billing === "metered";
-	const inputPricePerM = metered ? (item.model.cost?.input ?? 0) : 0;
-	const cacheWritePricePerM = metered ? (item.model.cost?.cacheWrite || inputPricePerM) : 0;
-	const outputPricePerM = metered ? (item.model.cost?.output ?? 0) : 0;
+	const inputPricePerM = metered ? (item.cost?.input ?? 0) : 0;
+	const cacheWritePricePerM = metered ? (item.cost?.cacheWrite || inputPricePerM) : 0;
+	const outputPricePerM = metered ? (item.cost?.output ?? 0) : 0;
 
 	const prefillCostUsd = (estimatedPrefillTokens / 1_000_000) * cacheWritePricePerM;
 
@@ -166,7 +166,7 @@ function evaluateCandidate(
 	const effectiveQuotaPressure = item.isFree ? 1.0 : item.quotaPressure;
 	// Subscription tokens are paid in quota: scarcer models and tighter windows cost more per token.
 	const quotaPerToken = item.profile.quotaWeight * effectiveQuotaPressure;
-	const price = metered ? referencePrice(item.model.cost) : item.referencePrice;
+	const price = metered ? referencePrice(item.cost) : item.referencePrice;
 	const forecast = !item.isFree && price
 		? forecastTask(item, contextTokens, isSameModel, totalGeneratedTokens, requests) : undefined;
 
@@ -317,7 +317,7 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 	const switchLimit = config.maxTaskQuotaFraction ?? 0.5;
 	for (const item of pool) {
 		// Quota that would otherwise expire unused buys one difficulty level more on that provider.
-		const greedy = !item.isFree && item.quotaPressure < GREEDY_PRESSURE && !classification.holdCurrent &&
+		const greedy = !item.isFree && !item.payPerUse && item.quotaPressure < GREEDY_PRESSURE && !classification.holdCurrent &&
 			classification.difficulty >= 2 && classification.difficulty < 5;
 		const difficulty = (greedy ? classification.difficulty + 1 : classification.difficulty) as Difficulty;
 		const requiredIntelligence = DIFFICULTY_MIN_INTELLIGENCE[difficulty];
@@ -365,6 +365,16 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 		eligible = available.filter((c) => c.intelligence >= maxQ - 2);
 	}
 
+	// Pay-per-use models cost money on every request: use them only when nothing included qualifies.
+	const payPerUse = new Set(pool.filter((item) => item.payPerUse).map((item) => item.key));
+	let included = eligible.filter((c) => qualifies(c) && !payPerUse.has(c.modelKey));
+	// A surplus-quota bar raised one level must not push the task onto a paid model.
+	if (!included.length) {
+		included = available.filter((c) => !payPerUse.has(c.modelKey) && (freeAllowed || !c.isFree) &&
+			c.intelligence >= DIFFICULTY_MIN_INTELLIGENCE[classification.difficulty]);
+	}
+	if (included.length) eligible = included;
+
 	// Do not sacrifice the task's capability floor for a cheaper, inadequate model.
 	const highBurn = (c: CandidateEvaluation) => (c.forecast?.shareOfRemaining ?? 0) > 0.25;
 	const lowBurn = eligible.filter(c => !highBurn(c));
@@ -409,6 +419,7 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 	if (!currentUnhealthy && (input.stableScene || classification.holdCurrent)) {
 		for (const candidate of available) {
 			if (!candidate.isSameModel || (input.stableScene && !qualifies(candidate)) ||
+				(included.length && payPerUse.has(candidate.modelKey)) ||
 				(lowBurn.length && highBurn(candidate))) continue;
 			if (holdingFollowUp && candidate.effort === input.currentEffort) {
 				held = candidate;
