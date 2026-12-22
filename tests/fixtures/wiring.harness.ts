@@ -292,7 +292,7 @@ describe("extension wiring", () => {
 				toolResults: [{ toolCallId: `t${i}`, isError: false }],
 			});
 		}
-		expect(statuses.at(-1)).toMatch(/router: d3 · manual\/writing\/execution ↪ · muse-ember-1\.1-free:max \(free\)/);
+		expect(statuses.at(-1)).toMatch(/router: d3 · manual\/writing\/execution ↪ · opencode-go\/muse-ember-1\.1-free:max \(free\)/);
 		for (let i = 0; i < 2; i++) {
 			await fire("turn_start");
 			await fire("turn_end", {
@@ -300,7 +300,7 @@ describe("extension wiring", () => {
 				toolResults: [{ toolCallId: `e${i}`, isError: true }],
 			});
 		}
-		expect(statuses.at(-1)).toMatch(/router: d4 · manual\/writing\/analysis ↪ · escalated \(tool_errors\) · claude-opus-5-5:/);
+		expect(statuses.at(-1)).toMatch(/router: d4 · manual\/writing\/analysis ↪ · escalated \(tool_errors\) · anthropic\/claude-opus-5-5:/);
 	});
 
 	test("antigravity context hook trims/summarizes >150KB replays, locks prefix, and recovers without 24h quarantine", async () => {

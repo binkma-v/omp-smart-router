@@ -150,7 +150,7 @@ function formatDecisionSummary(decision: RouteDecision, scene?: SceneState, note
 	const phase = classification.phase ? "/" + classification.phase : "";
 	const task = mode + domain + phase + (classification.continued ? " ↪" : "");
 	const noteTag = note ? `${note} · ` : "";
-	return `router: d${classification.difficulty} · ${task} · ${noteTag}${cacheTag}${chosen.model.id}:${chosen.effort} (${tierTag})`;
+	return `router: d${classification.difficulty} · ${task} · ${noteTag}${cacheTag}${chosen.modelKey}:${chosen.effort} (${tierTag})`;
 }
 
 function formatModelsTable(catalog: readonly DiscoveredModel[]): string {
@@ -251,7 +251,7 @@ function formatStatusReport(
 			lines.push(
 				"Alternatives: " +
 					alternatives
-						.map((a) => `${a.model.id}:${a.effort}(Q${a.intelligence},s=${a.totalScore.toFixed(2)})`)
+						.map((a) => `${a.modelKey}:${a.effort}(Q${a.intelligence},s=${a.totalScore.toFixed(2)})`)
 						.join(" | "),
 			);
 		}
@@ -969,7 +969,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		taskState.escalations += 1;
 		lastDecision = {
 			...escalatedDecision,
-			reason: `mid-task escalation (${signal.detail}) -> ${escalatedDecision.chosen.model.id}:${escalatedDecision.chosen.effort}`,
+			reason: `mid-task escalation (${signal.detail}) -> ${escalatedDecision.chosen.modelKey}:${escalatedDecision.chosen.effort}`,
 		};
 
 		updateStatus(ctx, formatDecisionSummary(lastDecision, scene, `escalated (${signal.trigger})`));
