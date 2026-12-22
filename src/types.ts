@@ -351,6 +351,8 @@ export interface EscalationSignal {
 }
 
 export interface RouterConfig {
+	/** Why `smart-router.json` could not be loaded; set only on the disabled fallback config. */
+	loadError?: string;
 	lowUsageHours?: LowUsageHours;
 	enabled: boolean;
 	/** Restrict routing to these providers; empty (default) allows every signed-in provider. */

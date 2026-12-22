@@ -76,8 +76,22 @@ function writeJsonAtomic(filePath: string, data: unknown): void {
 	}
 }
 
+/** The user's config file, empty when absent. Unreadable content is an error, never "no settings". */
+function readConfigFile(): { raw?: Partial<RouterConfig>; error?: string } {
+	try {
+		const raw: unknown = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+		if (raw && typeof raw === "object" && !Array.isArray(raw)) return { raw };
+		return { error: "not a JSON object" };
+	} catch (error) {
+		const { code, message } = error as NodeJS.ErrnoException;
+		return code === "ENOENT" ? {} : { error: message };
+	}
+}
+
 export function loadConfig(): RouterConfig {
-	const raw = readJsonSafe<RouterConfig>(CONFIG_PATH);
+	const { raw, error } = readConfigFile();
+	// Defaults would widen allowedProviders and drop overrides, so a broken file disables routing.
+	if (error) return { ...structuredClone(DEFAULT_CONFIG), enabled: false, loadError: error };
 	if (!raw) return structuredClone(DEFAULT_CONFIG);
 	return {
 		...DEFAULT_CONFIG,
@@ -119,14 +133,13 @@ export function loadConfig(): RouterConfig {
 	};
 }
 
-export function saveConfig(config: RouterConfig): void {
-	writeJsonAtomic(CONFIG_PATH, config);
-}
-
-/** Persist only explicitly changed keys so future DEFAULT_CONFIG updates aren't shadowed. */
+/**
+ * Persist only explicitly changed keys so future DEFAULT_CONFIG updates aren't shadowed.
+ * A file that can't be loaded is left untouched; the returned config carries `loadError`.
+ */
 export function patchConfig(patch: Partial<RouterConfig>): RouterConfig {
-	const existing = readJsonSafe<RouterConfig>(CONFIG_PATH) ?? {};
-	writeJsonAtomic(CONFIG_PATH, { ...existing, ...patch });
+	const { raw, error } = readConfigFile();
+	if (!error) writeJsonAtomic(CONFIG_PATH, { ...raw, ...patch });
 	return loadConfig();
 }
 

@@ -153,7 +153,7 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 
 ## ⚙️ Configuration
 
-Zero config required. Put only the keys you want to override in `~/.omp/agent/smart-router.json`:
+Zero config required. Put only the keys you want to override in `~/.omp/agent/smart-router.json`. If the file can't be read or isn't a JSON object, routing pauses with a warning until you fix it; the router never overwrites it.
 
 ```json
 {

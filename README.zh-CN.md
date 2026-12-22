@@ -153,7 +153,7 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 
 ## ⚙️ 配置
 
-零配置可用。按需在 `~/.omp/agent/smart-router.json` 中只写要修改的字段：
+零配置可用。按需在 `~/.omp/agent/smart-router.json` 中只写要修改的字段。文件读不出来或不是 JSON 对象时，路由会暂停并提示，直到你改好；路由器不会覆盖它。
 
 ```json
 {
