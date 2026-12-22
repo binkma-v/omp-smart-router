@@ -195,6 +195,68 @@ describe("extension wiring", () => {
 		]);
 	});
 
+	test("a broken config pauses routing, is never overwritten, and resumes once fixed", async () => {
+		// Load only after the test judge has replaced the provider module.
+		const { default: smartRouter } = await import("../../src/index.ts");
+		const muse = model("opencode-go", "muse-ember-1.1-free", 40.8, true);
+		const opus = model("anthropic", "claude-opus-5-5", 59.1);
+		const file = path.join(home, ".omp", "agent", "smart-router.json");
+		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
+		let command!: (args: string, ctx: unknown) => Promise<void>;
+		const statuses: string[] = [];
+		const notices: string[] = [];
+		const ctx = {
+			mode: "interactive", agent: { kind: "main" }, hasUI: true, model: opus as unknown,
+			ui: { setStatus: (_key: string, text: string) => statuses.push(text), notify: (text: string) => notices.push(text) },
+			sessionManager: { getSessionId: () => "s-config", getBranch: () => [], getLeafId: () => "leaf" },
+			modelRegistry: { getAvailable: () => [muse, opus], getApiKey: async () => "key" },
+			getContextUsage: () => ({ tokens: 2_000 }),
+		};
+		const broken = '{"allowedProviders":["anthropic"],}';
+		fs.writeFileSync(file, broken);
+		try {
+			smartRouter({
+				pi: { settings: {} },
+				on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, fn),
+				registerCommand: (_name: string, spec: { handler: typeof command }) => { command = spec.handler; },
+				appendEntry() {},
+				setModel: async (next: unknown) => { ctx.model = next; return true; },
+				setThinkingLevel() {},
+				getThinkingLevel: () => "medium",
+			} as never);
+			const fire = (name: string, event: unknown = {}) => handlers.get(name)!(event, ctx);
+			judgeReply = '{"d":1,"k":"qa","phase":"analysis","out":"s","follow":false,"reasoning":0.1,"novelty":0,"complexity":0,"uncertainty":0,"execution":0.5,"confidence":0.9}';
+			const calls = judgeCalls;
+
+			await fire("session_start");
+			await fire("before_agent_start", { reason: "prompt", prompt: "SMTP 是啥" });
+			expect(await fire("before_subagent_spawn", { agent: "task", modelRole: "task", patterns: [] })).toBeUndefined();
+			expect(ctx.model).toBe(opus);
+			expect(judgeCalls).toBe(calls);
+			expect(statuses.at(-1)).toBe("router: off · config error");
+			expect(notices).toHaveLength(1);
+			expect(notices[0]).toContain("Smart router is paused");
+
+			for (const content of [broken, "[]", "null", ""]) {
+				fs.writeFileSync(file, content);
+				for (const args of ["off", "on"]) await command(args, ctx);
+				expect(fs.readFileSync(file, "utf8")).toBe(content);
+			}
+			expect(notices.join("\n")).not.toContain("enabled");
+
+			fs.writeFileSync(file, "{}");
+			await fire("before_agent_start", { reason: "prompt", prompt: "SMTP 是啥" });
+			expect(ctx.model).toBe(muse);
+
+			// A missing file is not an error: commands still create it.
+			fs.rmSync(file);
+			await command("off", ctx);
+			expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ enabled: false });
+		} finally {
+			fs.rmSync(file, { force: true });
+		}
+	});
+
 	test("session scenes are automatic by default, sticky, and independent of model overrides", async () => {
 		// Load only after the test judge has replaced the provider module.
 		const { default: smartRouter } = await import("../../src/index.ts");

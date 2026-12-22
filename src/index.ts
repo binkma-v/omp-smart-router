@@ -291,6 +291,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	const agyContext = new AntigravityContextManager();
 	let scene: SceneState = {};
 	let lastApplied: { session: string; model?: string; effort?: string } | undefined;
+	let warnedConfigError: string | undefined;
 
 	const activeSetting = (ctx: ExtensionContext): ActiveSetting => ({
 		model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
@@ -462,7 +463,9 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		config = loadConfig();
 		telemetry = loadTelemetry();
 		const available = ctx.modelRegistry.getAvailable();
-		catalog = scanAvailableModels(available, config, telemetry, quotaWithCooldowns(now, available), now, aaSnapshot);
+		// A broken config offers no models, so nothing (judge included) runs outside the user's limits.
+		catalog = config.loadError ? []
+			: scanAvailableModels(available, config, telemetry, quotaWithCooldowns(now, available), now, aaSnapshot);
 		lastScanAt = now;
 		return catalog;
 	};
@@ -470,7 +473,8 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	const updateStatus = (ctx: ExtensionContext, text?: string): void => {
 		if (!ctx.hasUI) return;
 		if (!config.enabled || scene.modelOff) {
-			ctx.ui.setStatus(STATUS_KEY, scene.modelOff ? "router: off · manual model" : "router: off");
+			ctx.ui.setStatus(STATUS_KEY, config.loadError ? "router: off · config error"
+				: scene.modelOff ? "router: off · manual model" : "router: off");
 			return;
 		}
 		const sessionId = ctx.sessionManager.getSessionId();
@@ -485,10 +489,28 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		pi.appendEntry(SCENE_ENTRY, { ...scene, session: ctx.sessionManager.getSessionId() });
 	};
 
+	// Re-read a broken config until the user fixes it, and say why routing is paused.
+	const checkConfig = (ctx: ExtensionContext) => {
+		if (config.loadError) {
+			config = loadConfig();
+			lastScanAt = 0;
+		}
+		if (!config.loadError) {
+			warnedConfigError = undefined;
+			return;
+		}
+		updateStatus(ctx);
+		if (ctx.hasUI && warnedConfigError !== config.loadError) {
+			warnedConfigError = config.loadError;
+			ctx.ui.notify(`Smart router is paused: can't load ${CONFIG_PATH} (${config.loadError}). Fix the file; it was left untouched.`, "warning");
+		}
+	};
+
 	// OMP 19.7 does not dispatch model_changed to extensions. Check before any
 	// routing action, including the first prompt after /model or a cycle shortcut.
 	const canSwitch = (ctx: ExtensionContext): boolean => {
 		const session = ctx.sessionManager.getSessionId();
+		checkConfig(ctx);
 		if (!config.enabled || scene.modelOff) return false;
 		if (ctx.agent.kind === "sub") return true;
 		const before = activeSetting(ctx);
@@ -599,6 +621,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		// Non-blocking background refresh of 5h/7d quotas.
 		void triggerQuotaRefresh();
 		void triggerAaRefresh();
+		checkConfig(ctx);
 		updateStatus(ctx);
 	});
 
@@ -626,7 +649,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 	// (Stage 1: strip thinking + fold old tool outputs; Stage 2: summarize far history + keep recent turns;
 	// Stage 3: hard byte ceiling + prefix lock so subsequent Antigravity turns stay in 1M live `resume` mode).
 	pi.on("context", async (event, ctx) => {
-		if (!config.antigravityReplay.enabled) return;
+		if (config.loadError || !config.antigravityReplay.enabled) return;
 		if (!isAntigravityModel(ctx.model)) return;
 
 		const sessionId = ctx.sessionManager.getSessionId();
@@ -1086,6 +1109,13 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			const cmd = sub.toLowerCase();
 			const sessionId = ctx.sessionManager.getSessionId();
 
+			config = loadConfig();
+			lastScanAt = 0;
+			if (config.loadError) {
+				warnedConfigError = undefined; // an explicit command always repeats the warning
+				checkConfig(ctx);
+				return;
+			}
 			if (cmd !== "on" && cmd !== "off") canSwitch(ctx);
 
 			if (cmd === "scene") {
@@ -1145,7 +1175,6 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			}
 
 			if (cmd === "aa") {
-				config = loadConfig();
 				if (!aaSnapshotUrl() && !aaApiKey()) {
 					ctx.ui.notify("No AA source configured: set aa.snapshotUrl / AA_SNAPSHOT_URL, or set AA_API_KEY / aa.apiKey in smart-router.json.", "warning");
 					return;
