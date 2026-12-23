@@ -1,4 +1,4 @@
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, isContextOverflow } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import {
@@ -112,6 +112,10 @@ const RATE_LIMIT = /rate[ _-]limit|too many requests|(?:usage limit|quota) (?:re
 // prompt, not the model's health, so it gets a short quarantine and the fallback leaves that provider.
 const PROMPT_POLICY = /\binvalid_prompt\b|flagged as potentially violating|violat\w* (?:our |the )?usage polic/i;
 const PROMPT_POLICY_QUARANTINE_MS = 10 * 60_000;
+// The model itself can't serve this account: missing, forbidden, or barred by a data policy.
+const MODEL_UNAVAILABLE = /unknown model|unsupported model|model_not_found|\bmodel\b[^.\n]{0,80}(?:not (?:found|enabled|supported|available)|does not exist|unsupported)|trains on request data|data policy|privacy|permission[ _](?:denied|error)|do(?:es)? not have (?:access|permission)|not enabled for/i;
+// Any other HTTP 400 may be about this one request, so the model is only skipped briefly.
+const BAD_REQUEST_QUARANTINE_MS = 10 * 60_000;
 const RETRY_ENABLED = lookup("retry.enabled");
 const RETRY_MODEL_FALLBACK = lookup("retry.modelFallback");
 const RETRY_FALLBACK_CHAINS = lookup("retry.fallbackChains");
@@ -848,23 +852,21 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				agyContext.noteTurnCompleted(sessionIdForReplay, turnModel, false);
 			}
 
+			// A too-long conversation says nothing about the model; omp compacts and retries it.
+			if (isContextOverflow(assistant)) return;
+
 			const isPromptPolicy = PROMPT_POLICY.test(errMsg);
-			const isPolicyBlock =
-				isPromptPolicy ||
-				status === 400 ||
-				status === 403 ||
-				status === 404 ||
-				/unknown model|trains on request data|privacy|invalid_request_error|not enabled|model_not_found|permission|unsupported/i.test(
-					errMsg,
-				);
+			const isUnavailable = status === 403 || status === 404 || MODEL_UNAVAILABLE.test(errMsg);
 			const isRateLimit = !isPromptPolicy && (status === 429 || RATE_LIMIT.test(errMsg));
 			const accountLimit = isRateLimit && ACCOUNT_LIMIT.test(errMsg);
-			const quarantineReason = isRateLimit || isPolicyBlock
+			const quarantineReason = isPromptPolicy || isRateLimit || isUnavailable || status === 400
 				? errMsg.slice(0, 140) || (isRateLimit ? "rate limited" : `HTTP ${status}`)
 				: undefined;
+			// Undefined keeps the default 24 h quarantine.
 			const quarantineMs = isPromptPolicy
 				? PROMPT_POLICY_QUARANTINE_MS
-				: isRateLimit ? quotaResetDelay(errMsg) : undefined;
+				: isRateLimit ? quotaResetDelay(errMsg)
+				: isUnavailable ? undefined : BAD_REQUEST_QUARANTINE_MS;
 			if (accountLimit && quarantineMs !== undefined && turnModel?.provider) {
 				// Only the exhausted quota group backs off; sibling groups keep serving.
 				saveProviderCooldown(quotaKey(turnModel.provider, key.slice(key.indexOf("/") + 1)), Date.now() + quarantineMs);

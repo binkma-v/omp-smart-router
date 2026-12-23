@@ -29,6 +29,9 @@ fs.writeFileSync(path.join(home, ".omp", "agent", "models.yml"),
 let judgeReply = "";
 let judgeCalls = 0;
 mock.module("@oh-my-pi/pi-ai", () => ({
+	// pi-ai only resolves inside omp; this stands in for its overflow detection.
+	isContextOverflow: (message: { errorMessage?: string }) =>
+		/prompt is too long|context_length_exceeded/.test(message.errorMessage ?? ""),
 	completeSimple: async () => {
 		judgeCalls++;
 		return { content: [{ type: "text", text: judgeReply }] };
@@ -254,6 +257,51 @@ describe("extension wiring", () => {
 			expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ enabled: false });
 		} finally {
 			fs.rmSync(file, { force: true });
+		}
+	});
+
+	test("only an unavailable model is quarantined for a day; a bad or oversized request is not", async () => {
+		// Load only after the test judge has replaced the provider module.
+		const { default: smartRouter } = await import("../../src/index.ts");
+		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
+		const ctx = {
+			mode: "interactive", agent: { kind: "main" }, hasUI: false, model: undefined,
+			ui: { setStatus() {}, notify() {} },
+			sessionManager: { getSessionId: () => "s-errors", getBranch: () => [], getLeafId: () => "leaf" },
+			modelRegistry: { getAvailable: () => [], getApiKey: async () => "key" },
+			getContextUsage: () => ({ tokens: 2_000 }),
+		};
+		smartRouter({
+			pi: { settings: {} },
+			on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, fn),
+			registerCommand() {}, appendEntry() {}, setThinkingLevel() {},
+			setModel: async () => true,
+			getThinkingLevel: () => "medium",
+		} as never);
+		const file = path.join(home, ".omp", "agent", "smart-router-telemetry.json");
+		const hoursBlocked = async (id: string, errorStatus: number | undefined, errorMessage: string) => {
+			await handlers.get("turn_end")!({
+				message: { role: "assistant", provider: "errors", model: id, stopReason: "error", errorStatus, errorMessage, content: [] },
+				toolResults: [],
+			}, ctx);
+			const until = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8"))[`errors/${id}`]?.blockedUntil : undefined;
+			return until === undefined ? 0 : (until - Date.now()) / 3_600_000;
+		};
+
+		const cases: [string, number | undefined, string, number][] = [
+			["overflow", 400, '{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}', 0],
+			["overflow-code", 400, "This model's maximum context length is 128000 tokens. (context_length_exceeded)", 0],
+			["bad-request", 400, '{"type":"invalid_request_error","message":"tools.3.input_schema: invalid"}', 1 / 6],
+			["bad-param", 400, "Unsupported parameter: temperature", 1 / 6],
+			["missing", 404, "not found", 24],
+			["forbidden", 403, "forbidden", 24],
+			["unsupported", 400, "The model `x` is not supported with this account.", 24],
+			["privacy", 400, "Provider trains on request data; blocked by your privacy settings", 24],
+			["server", 500, "internal error", 0],
+		];
+		for (const [id, status, message, hours] of cases) {
+			expect([id, Math.round((await hoursBlocked(id, status, message)) * 100) / 100])
+				.toEqual([id, Math.round(hours * 100) / 100]);
 		}
 	});
 
