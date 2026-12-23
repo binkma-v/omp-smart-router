@@ -266,7 +266,7 @@ export interface TelemetryEntry {
 	samples: number;
 	consecutiveErrors: number;
 	lastErrorAt?: number;
-	/** Epoch ms until which this model is quarantined due to a policy/privacy/400/403/404 error. */
+	/** Epoch ms until which this model is quarantined after an error: unavailable model, rate limit, prompt policy or bad request. */
 	blockedUntil?: number;
 	blockReason?: string;
 	lastUsedAt: number;

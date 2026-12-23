@@ -271,7 +271,7 @@ flowchart LR
 
 - **Escalation** (at most once per prompt): 2 consecutive tool-error turns, an easy task still running after 3 tool turns, or `+14k` context growth (reassessed at `d4`).
 - **Quota**: reads from omp `auth-gateway` (`/v1/usage`) or `omp usage`; weekly forecasts use rolling 24h burn; a 5h window ≥ `96%` or an explicit rate limit always triggers protection.
-- **Failover**: policy errors quarantine a model for `24 h`; rate limits quarantine until the reported reset (`20 min` fallback); account/plan limits cool down the entire provider. Failed requests are never automatically resent.
+- **Failover**: an unavailable model (403/404, not found, data-policy block) is quarantined for `24 h`, any other HTTP 400 or a prompt-moderation refusal for `10 min`, and context overflow not at all; rate limits quarantine until the reported reset (`20 min` fallback); account/plan limits cool down the entire provider. Failed requests are never automatically resent.
 - **Antigravity ACP replay guard**: adapts replays above the `150 KB` ACP limit via non-destructive pruning, far-history summarization, and prefix locking.
 
 </details>
