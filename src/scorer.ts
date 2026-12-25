@@ -26,6 +26,7 @@ import {
 } from "./types.ts";
 
 import { forecastTask, referencePrice } from "./budget.ts";
+import { isNewerVersion } from "./catalog.ts";
 import { expectedRequests, type WorkloadHistory } from "./workload.ts";
 
 export interface RouteInput {
@@ -277,25 +278,14 @@ function buildReason(
 	return `d${classification.difficulty} (${classification.kind}), ctx ${ctxK}: routed to ${chosen.modelKey}:${chosen.effort} (${tag}, ~${chosen.estimatedLatencySec.toFixed(1)}s${qNote})`;
 }
 
-// Compare only explicitly versioned siblings from the same provider with identical prices.
-function newerSamePrice(a: CandidateEvaluation, b: CandidateEvaluation): boolean {
-	if (a.model.provider !== b.model.provider || a.billing !== b.billing) return false;
-	const parse = (id: string) => /^(.+?)-(\d+(?:\.\d+)*)([-_].+)$/i.exec(id);
-	const av = parse(a.model.id);
-	const bv = parse(b.model.id);
-	if (!av || !bv || av[1]!.toLowerCase() !== bv[1]!.toLowerCase() || av[3]!.toLowerCase() !== bv[3]!.toLowerCase()) return false;
+// A newer version replaces its older sibling when it bills the same way and costs no more.
+function supersedes(a: CandidateEvaluation, b: CandidateEvaluation): boolean {
+	if (a.billing !== b.billing || !isNewerVersion(a.model, b.model)) return false;
 	const ac = a.model.cost;
 	const bc = b.model.cost;
-	if (!ac || !bc || !(["input", "output", "cacheRead", "cacheWrite"] as const)
-		.every((key) => Number.isFinite(ac[key]) && ac[key] === bc[key]) ||
-		JSON.stringify(ac.longContext ?? null) !== JSON.stringify(bc.longContext ?? null)) return false;
-	const left = av[2]!.split(".").map(Number);
-	const right = bv[2]!.split(".").map(Number);
-	for (let i = 0; i < Math.max(left.length, right.length); i++) {
-		const delta = (left[i] ?? 0) - (right[i] ?? 0);
-		if (delta !== 0) return delta > 0;
-	}
-	return false;
+	return Boolean(ac && bc) && (["input", "output", "cacheRead", "cacheWrite"] as const)
+		.every((key) => Number.isFinite(ac[key]) && ac[key] <= bc[key]) &&
+		JSON.stringify(ac.longContext ?? null) === JSON.stringify(bc.longContext ?? null);
 }
 
 export function chooseRoute(input: RouteInput): RouteDecision | undefined {
@@ -390,7 +380,7 @@ export function chooseRoute(input: RouteInput): RouteDecision | undefined {
 	if (preferredFree.length) eligible = preferredFree;
 	// Prefer the newest eligible sibling without suppressing fallbacks that cannot serve this request.
 	eligible = eligible.filter((candidate, _, candidates) =>
-		!candidates.some((other) => newerSamePrice(other, candidate)));
+		!candidates.some((other) => supersedes(other, candidate)));
 	const rated = eligible.filter((c) => c.intelligenceSource !== "estimate");
 	if (rated.length) eligible = rated;
 	if (preferredFree.length) {

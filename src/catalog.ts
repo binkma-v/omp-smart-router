@@ -324,6 +324,25 @@ function computeRecentErrorPenalty(entry: TelemetryStore[string] | undefined, no
 	return entry.consecutiveErrors * 6 * decay;
 }
 
+// Family, version and variant: `claude-opus-5-6`, `gpt-6.3-astra`, `kimi-k3.1-pro`. Sizes such as
+// `120b` are not versions, and a trailing snapshot date does not make a separate variant.
+const VERSIONED_ID = /^(.*?[a-z])-?v?(\d+(?:[.-]\d{1,2})*)(?![^-_])(.*?)(?:-\d{8})?$/;
+
+/** Whether `a` is a higher version of the same provider, family and variant as `b`. */
+export function isNewerVersion(a: Model<Api>, b: Model<Api>): boolean {
+	if (a.provider !== b.provider) return false;
+	const av = VERSIONED_ID.exec(a.id.toLowerCase());
+	const bv = VERSIONED_ID.exec(b.id.toLowerCase());
+	if (!av || !bv || av[1] !== bv[1] || av[3] !== bv[3]) return false;
+	const left = av[2]!.split(/[.-]/).map(Number);
+	const right = bv[2]!.split(/[.-]/).map(Number);
+	for (let i = 0; i < Math.max(left.length, right.length); i++) {
+		const delta = (left[i] ?? 0) - (right[i] ?? 0);
+		if (delta !== 0) return delta > 0;
+	}
+	return false;
+}
+
 export function scanAvailableModels(
 	models: readonly Model<Api>[],
 	config: RouterConfig,
@@ -398,11 +417,12 @@ export function scanAvailableModels(
 			: aaIndex
 				? matchAaCapabilities(aaIndex, model.id, model.name)?.capabilities
 				: undefined;
+		const baseline = nativeInt ?? capabilities?.general;
 
 		discovered.push({
 			key,
-			intelligence: nativeInt ?? ESTIMATED_INT[profile.tier],
-			intelligenceSource: nativeInt === undefined ? "estimate" : "omp",
+			intelligence: baseline ?? ESTIMATED_INT[profile.tier],
+			intelligenceSource: nativeInt !== undefined ? "omp" : baseline !== undefined ? "aa" : "estimate",
 			capabilities: capabilities && Object.keys(capabilities).length ? capabilities : undefined,
 			model,
 			isFree: free,
@@ -421,6 +441,18 @@ export function scanAvailableModels(
 			judgeSamples: stats?.judgeSamples ?? 0,
 			judgeBlocked: (stats?.judgeBlockedUntil ?? 0) > now,
 		});
+	}
+
+	// Without an OMP int, a model takes the higher of its AA general score and its older versions' baseline.
+	const rated = discovered.filter((item) => item.intelligenceSource !== "estimate");
+	for (const item of discovered) {
+		if (item.intelligenceSource === "omp") continue;
+		for (const older of rated) {
+			if (!isNewerVersion(item.model, older.model)) continue;
+			if (item.intelligenceSource !== "estimate" && item.intelligence >= older.intelligence) continue;
+			item.intelligence = older.intelligence;
+			item.intelligenceSource = older.intelligenceSource;
+		}
 	}
 
 	if (quotaSnapshot) updateQuotaPressure(discovered, config, quotaSnapshot, now);

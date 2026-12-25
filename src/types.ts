@@ -233,7 +233,7 @@ export interface QuotaSnapshot {
 
 export interface DiscoveredModel {
 	intelligence: number;
-	intelligenceSource: "omp" | "estimate";
+	intelligenceSource: "omp" | "aa" | "estimate";
 	/** Manual capabilities or the matched AA snapshot. */
 	capabilities?: Partial<Record<CapabilityKey, number>>;
 	key: string; // `${provider}/${id}`
@@ -454,7 +454,7 @@ export interface AaSnapshot {
 
 export interface CandidateEvaluation {
 	intelligenceSource: "omp" | "estimate" | "override" | "aa";
-	/** OMP int (or explicit override) before the AA capability blend. */
+	/** Explicit override, OMP int, or its AA/older-version fallback, before the AA capability blend. */
 	baseIntelligence: number;
 	/** AA-blend adjustment actually applied to intelligence (0 when none). */
 	capabilityDelta: number;

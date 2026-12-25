@@ -89,7 +89,7 @@ Scene selection and model routing are **two independent axes**, both automatic b
 
 ### Task domains & Artificial Analysis profiles
 
-The router blends each model's **relative domain strength** against its own AA general score into omp's intelligence baseline (default `capabilityBlend: 0.35`, capped at `±12` int points).
+The router blends each model's **relative domain strength** against its own AA general score into omp's intelligence baseline (default `capabilityBlend: 0.35`, capped at `±12` int points). A model omp has not rated yet uses the higher of its AA general score and the baseline of its older versions.
 
 | Scene | Primary AA dimensions & benchmarks |
 | :--- | :--- |

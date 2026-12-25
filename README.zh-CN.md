@@ -89,7 +89,7 @@ router: d3 · auto/code/analysis · recovered · anthropic/claude-opus-5-5:mediu
 
 ### 任务场景与 Artificial Analysis 评分维度
 
-路由器以 OMP 综合智力分为基线，将模型在各维度上**相对自身综合分的偏差**折算进有效智力（默认 `capabilityBlend: 0.35`，总调整封顶 `±12`）。
+路由器以 OMP 综合智力分为基线，将模型在各维度上**相对自身综合分的偏差**折算进有效智力（默认 `capabilityBlend: 0.35`，总调整封顶 `±12`）。OMP 尚未评分的模型，取其 AA 综合分与旧版本基线中较高的一个。
 
 | 场景 | 主要参考的 AA 维度与基准 |
 | :--- | :--- |

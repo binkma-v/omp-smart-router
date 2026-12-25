@@ -135,6 +135,79 @@ describe("omp-smart-router catalog, quota & scorer", () => {
 		const newSol = fakeModel("openai-codex", "gpt-6.2-sol", { int: 59, input: 2, output: 10 });
 		expect(route([oldSol, newSol])?.chosen.model.id).toBe("gpt-6.2-sol");
 	});
+
+	test.each([
+		["claude-opus-5-5", "claude-opus-5-6", true],
+		["claude-opus-5", "claude-opus-5-6", true],
+		["claude-opus-4-8", "claude-opus-5", true],
+		["claude-opus-4-5-20251101", "claude-opus-5-6", true],
+		["claude-opus-5-9", "claude-opus-5-10", true],
+		["kimi-k3-pro", "kimi-k3.1-pro", true],
+		["glm-5.3", "glm-5.4", true],
+		["claude-sonnet-5-5", "claude-opus-5-6", false],
+		["glm-5.3", "glm-5.4-flash", false],
+		["claude-opus-20b", "claude-opus-120b", false],
+	])("version preference: %s -> %s superseded=%p", (oldId, newId, superseded) => {
+		// The older model scores higher, so only the version rule can select the newer one.
+		const older = fakeModel("anthropic", oldId, { int: 62, input: 5, output: 25 });
+		const newer = fakeModel("anthropic", newId, { int: 59, input: 5, output: 25 });
+		const route = (models: Model<Api>[]) => chooseRoute({
+			catalog: scanAvailableModels(models, DEFAULT_CONFIG, {}),
+			classification: hardResearchTurn, contextTokens: 0, config: DEFAULT_CONFIG,
+		})?.chosen.model.id;
+		expect(route([older, newer])).toBe(superseded ? newId : oldId);
+		expect(route([newer, older])).toBe(superseded ? newId : oldId);
+	});
+
+	test("an unrated new version inherits its predecessor's rating and is not dropped as an estimate", () => {
+		const catalog = scanAvailableModels([
+			fakeModel("anthropic", "claude-opus-5-5", { int: 59, input: 4, output: 20 }),
+			fakeModel("anthropic", "claude-opus-5-6", { input: 4, output: 20 }),
+			fakeModel("openai-codex", "gpt-6.3-astra", { int: 61, input: 40, output: 200 }),
+		], DEFAULT_CONFIG, {});
+		expect(chooseRoute({ catalog, classification: hardResearchTurn, contextTokens: 0, config: DEFAULT_CONFIG })?.chosen)
+			.toMatchObject({ modelKey: "anthropic/claude-opus-5-6", intelligence: 59, intelligenceSource: "omp" });
+	});
+
+	test("models without an OMP int use the higher of AA general and their older versions", () => {
+		const entry = (general: number) => ({ capabilities: { general } });
+		const catalog = scanAvailableModels([
+			fakeModel("anthropic", "claude-opus-5-5", { int: 59 }),
+			fakeModel("anthropic", "claude-opus-5-6"),
+			fakeModel("anthropic", "claude-opus-5-7"),
+			fakeModel("anthropic", "claude-sonnet-5-5", { int: 55 }),
+			fakeModel("anthropic", "claude-sonnet-5-6"),
+			fakeModel("opencode-go", "glm-5.4"),
+			fakeModel("opencode-go", "mystery-pro"),
+		], DEFAULT_CONFIG, {}, undefined, Date.now(), {
+			fetchedAt: Date.now(),
+			models: {
+				"claude-opus-5-5": entry(70), "claude-opus-5-6": entry(65),
+				"claude-sonnet-5-6": entry(50), "glm-5.4": entry(48),
+			},
+		});
+		const ratings = Object.fromEntries(catalog.map((m) => [m.model.id, [m.intelligence, m.intelligenceSource]]));
+		expect(ratings).toMatchObject({
+			"claude-opus-5-5": [59, "omp"],
+			"claude-opus-5-6": [65, "aa"],
+			"claude-opus-5-7": [65, "aa"],
+			"claude-sonnet-5-6": [55, "omp"],
+			"glm-5.4": [48, "aa"],
+		});
+		expect(ratings["mystery-pro"]![1]).toBe("estimate");
+	});
+
+	test("a cheaper newer version supersedes, a pricier one competes on score", () => {
+		const route = (input: number, output: number) => chooseRoute({
+			catalog: scanAvailableModels([
+				fakeModel("anthropic", "claude-opus-5", { int: 62, input: 5, output: 25 }),
+				fakeModel("anthropic", "claude-opus-5-6", { int: 59, input, output }),
+			], DEFAULT_CONFIG, {}),
+			classification: hardResearchTurn, contextTokens: 0, config: DEFAULT_CONFIG,
+		})?.chosen.model.id;
+		expect(route(4, 20)).toBe("claude-opus-5-6");
+		expect(route(10, 50)).toBe("claude-opus-5");
+	});
 	test("a d3 reading task outgrows Muse on the third tool turn despite the warm cache", () => {
 		const state = {
 			active: true, initialDifficulty: 3, currentDifficulty: 3, kind: "research",
