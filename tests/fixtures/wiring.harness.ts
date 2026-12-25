@@ -537,6 +537,74 @@ describe("extension wiring", () => {
 		expect(records.filter((r) => r.t === "recover").length).toBe(2);
 	});
 
+	test("antigravity content-safety notices quarantine the model and switch providers", async () => {
+		// Load only after the test judge has replaced the provider module.
+		const { default: smartRouter } = await import("../../src/index.ts");
+		const agyClaude = { ...model("antigravity-cli", "claude-opus-5-5", 59.1), api: "antigravity-acp" };
+		const codex = model("openai-codex", "gpt-6.3-astra", 65);
+		const opus = model("anthropic", "claude-opus-5-5", 60);
+		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
+		const notices: string[] = [];
+		let session = "safety";
+		let thinking = "high";
+		const ctx = {
+			mode: "interactive", agent: { kind: "main" }, hasUI: true, model: agyClaude as unknown,
+			ui: { setStatus() {}, notify(msg: string) { notices.push(msg); } },
+			sessionManager: { getSessionId: () => session, getBranch: () => [], getLeafId: () => "leaf" },
+			modelRegistry: { getAvailable: () => [agyClaude, codex, opus], getApiKey: async () => "key" },
+			getContextUsage: () => ({ tokens: 2_000 }),
+		};
+		smartRouter({
+			pi: { settings: {} },
+			on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, fn),
+			registerCommand() {},
+			appendEntry() {},
+			setModel: async (next: unknown) => { ctx.model = next; return true; },
+			setThinkingLevel: (level: string) => { thinking = level; },
+			getThinkingLevel: () => thinking,
+		} as never);
+		const fire = (name: string, event: unknown = {}) => handlers.get(name)!(event, ctx);
+		const notice = "agent executor error: generating and executing: A response attempt was blocked by content safety filters\nOutput retries exhausted after 4 attempts";
+
+		await fire("session_start");
+		await fire("turn_start");
+		await fire("turn_end", {
+			message: {
+				role: "assistant", provider: "antigravity-cli", api: "antigravity-acp", model: "claude-opus-5-5",
+				stopReason: "error", errorMessage: notice, content: [],
+			},
+			toolResults: [],
+		});
+		expect((ctx.model as typeof agyClaude).provider).not.toBe("antigravity-cli");
+		expect(notices.at(-1)).toContain("switched to");
+
+		// Antigravity also finishes the ACP turn normally with its warning as text.
+		session = "safety-text";
+		ctx.model = agyClaude;
+		await fire("session_start");
+		await fire("turn_start");
+		await fire("turn_end", {
+			message: {
+				role: "assistant", provider: "antigravity-cli", api: "antigravity-acp", model: "claude-opus-5-5",
+				stopReason: "stop", content: [{ type: "text", text: `I'm settling on a plan.\n⚠ ${notice}` }],
+				usage: { output: 120 },
+			},
+			toolResults: [],
+		});
+		expect((ctx.model as typeof agyClaude).provider).not.toBe("antigravity-cli");
+		expect(notices.at(-1)).toContain("switched to");
+
+		const telemetry = JSON.parse(fs.readFileSync(path.join(home, ".omp", "agent", "smart-router-telemetry.json"), "utf8"));
+		const blockedUntil = telemetry["antigravity-cli/claude-opus-5-5"]?.blockedUntil;
+		expect(typeof blockedUntil).toBe("number");
+		expect(blockedUntil).toBeLessThanOrEqual(Date.now() + 10 * 60_000 + 5_000);
+
+		const file = path.join(home, ".omp", "agent", "smart-router-decisions.jsonl");
+		const records = fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+		expect(records.filter((r) => r.t === "recover" && r.session === "safety")).toHaveLength(1);
+		expect(records.filter((r) => r.t === "recover" && r.session === "safety-text")).toHaveLength(1);
+	});
+
 	test("account limits survive a scan and skip sibling models; declined switches try the next route", async () => {
 		// Load only after the test judge has replaced the provider module.
 		const { default: smartRouter } = await import("../../src/index.ts");

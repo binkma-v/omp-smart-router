@@ -10,8 +10,12 @@ describe("decision log", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "router-log-"));
 		const file = path.join(dir, "decisions.jsonl");
 		const chosen = (model: string, effort: string) => ({ model, effort });
-		appendDecision({ t: "route", session: "a", cls: { d: 4, source: "llm", ms: 2000 }, chosen: chosen("x/hydrogen", "high"), switched: true }, file);
-		appendDecision({ t: "route", session: "a", cls: { d: 1, source: "heuristic", ms: 0 }, chosen: chosen("x/muse", "max"), switched: false }, file);
+		appendDecision({ t: "route", session: "a", cls: { d: 4, source: "llm", ms: 2000, judgeAttempts: [
+			{ model: "p/primary", ok: false, reason: "timeout" }, { model: "p/haiku", ok: true },
+		] }, chosen: chosen("x/hydrogen", "high"), switched: true }, file);
+		appendDecision({ t: "route", session: "a", cls: { d: 1, source: "heuristic", ms: 0,
+			judgeAttempt: { model: "p/haiku", ok: false, reason: "error" },
+		}, chosen: chosen("x/muse", "max"), switched: false }, file);
 		appendDecision({ t: "override", session: "a", direction: 1 }, file);
 		appendDecision({ t: "escalate", session: "a", trigger: "context_growth" }, file);
 		appendDecision({ t: "outcome", session: "a", stop: "aborted" }, file);
@@ -27,6 +31,7 @@ describe("decision log", () => {
 		expect(summary).toContain("stronger 1, weaker 0");
 		expect(summary).toContain("context_growth 1");
 		expect(summary).toContain("aborted 1");
+		expect(summary).toContain("Classifier failures: primary timeout 1 · haiku error 1");
 		expect(fs.statSync(file).mode & 0o777).toBe(0o600);
 		fs.rmSync(dir, { recursive: true });
 	});

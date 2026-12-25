@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DECISION_LOG_PATH } from "./storage.ts";
-import { type CandidateEvaluation, type DiscoveredModel, EFFORT_LEVELS, type RouteDecision } from "./types.ts";
+import { type CandidateEvaluation, type Classification, type DiscoveredModel, EFFORT_LEVELS, type RouteDecision } from "./types.ts";
 
 // Local-only JSONL log of routing decisions and task outcomes, used to judge whether the
 // router picks well. One file, rotated once at 5 MB.
@@ -72,7 +72,7 @@ export function routeRecord(
 			stepDown: c.stepDown,
 			uncertain: c.uncertain,
 			hold: c.holdCurrent || undefined,
-			judgeAttempt: c.judgeAttempt,
+			judgeAttempts: c.judgeAttempts,
 			goal: c.goal,
 			demand: c.demand,
 		},
@@ -150,10 +150,14 @@ export function formatDecisionLog(records: DecisionRecord[], days: number, file 
 	const llm = routes.filter((r) => (r.cls as { source: string }).source === "llm");
 	const judgeMs = llm.map((r) => (r.cls as { ms: number }).ms).sort((a, b) => a - b);
 	const median = judgeMs.length ? judgeMs[Math.floor(judgeMs.length / 2)]! : 0;
+	type Attempts = NonNullable<Classification["judgeAttempts"]>;
 	const judgeFailures = tally(routes
-		.map((r) => (r.cls as { judgeAttempt?: { ok: boolean; model: string; reason?: string } }).judgeAttempt)
-		.filter((a) => a && !a.ok)
-		.map((a) => `${a!.model.split("/").pop()} ${a!.reason ?? "failed"}`));
+		.flatMap((r) => {
+			const cls = r.cls as { judgeAttempts?: Attempts; judgeAttempt?: Attempts[number] };
+			return cls.judgeAttempts ?? (cls.judgeAttempt ? [cls.judgeAttempt] : []);
+		})
+		.filter((a) => !a.ok)
+		.map((a) => `${a.model.split("/").pop()} ${a.reason ?? "failed"}`));
 	const held = routes.filter((r) => (r.cls as { hold?: boolean }).hold).length;
 	const greedy = routes.filter((r) => (r.chosen as { greedy?: boolean }).greedy).length;
 	const subagents = records.filter((r) => r.t === "subagent").length;

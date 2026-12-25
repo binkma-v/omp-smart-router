@@ -181,7 +181,7 @@ Zero config required. Put only the keys you want to override in `~/.omp/agent/sm
 | `maxTaskQuotaFraction` | `0.5` | Maximum predicted share of the full 5h quota for an automatic switch when calibrated; not a runtime spending cap |
 | `quotaCalibrationUrl` | local broker | Trusted same-account mirror, e.g. `http://192.0.2.10:4001/smart-router-rates.json` |
 | `opencodeGoPlan` | `"go"` | OpenCode Go tier (`"go"`, `"go-plus"`, `"go-teams"`) for monthly allowance burn |
-| `classifierModels` | `[]` (auto) | Ordered judge model overrides |
+| `classifierModels` | `[]` (auto) | Try usable judges in this order, each with its own timeout. If none are usable, pick one automatically. |
 | `allowTrainingModels` | `false` | Allow `*-contributor` models that opt in to training |
 | `cacheKeepContextTokens` | `16000` | Context threshold for stronger `d1–d2` cache protection among eligible candidates |
 | `switchHysteresis` | `0.14` | Minimum relative score gain required to switch off a healthy qualifying model |

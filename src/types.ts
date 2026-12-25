@@ -141,8 +141,8 @@ export interface Classification {
 	source: "heuristic" | "llm" | "history";
 	classifierModel?: string;
 	continued?: boolean;
-	/** The judge call behind this classification, for telemetry. */
-	judgeAttempt?: { model: string; ms: number; ok: boolean; reason?: string };
+	/** Ordered judge attempts behind this classification, for telemetry. */
+	judgeAttempts?: { model: string; ms: number; ok: boolean; reason?: string }[];
 	/** An easy request in the middle of a hard task: keep the current model and effort. */
 	holdCurrent?: boolean;
 }
@@ -379,11 +379,11 @@ export interface RouterConfig {
 	 * elsewhere; `[]` disables the fetch.
 	 */
 	antigravityUsageCommand?: string[];
-	/** Timeout for fast difficulty classifier call (ms). */
+	/** Timeout per judge attempt (ms). */
 	classifierTimeoutMs: number;
 	/**
-	 * Judge models to try first, in order. Empty (default): pick automatically from OMP scores,
-	 * measured judge latency and quota cost.
+	 * Try usable listed judges in order until one returns a valid rating. With no usable
+	 * listed judge, pick one automatically by OMP score, predicted latency and quota cost.
 	 */
 	classifierModels: string[];
 	/**

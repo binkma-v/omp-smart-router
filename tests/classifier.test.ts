@@ -1,10 +1,11 @@
-import { expect, mock, test } from "bun:test";
+import { expect, mock, test, vi } from "bun:test";
+import type { completeSimple } from "@oh-my-pi/pi-ai";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { scanAvailableModels } from "../src/catalog.ts";
 import { DEFAULT_CONFIG } from "../src/storage.ts";
 
 let answer = "";
-const judge = mock(async () => ({ content: [{ type: "text", text: answer }] }));
+const judge = mock(async (..._args: Parameters<typeof completeSimple>) => ({ content: [{ type: "text", text: answer }] }));
 mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple: judge }));
 const { classifyPrompt, classifyHeuristic } = await import("../src/classifier.ts");
 
@@ -202,9 +203,77 @@ test("a failed judge call never rates real work below d3, and reports the failur
 	answer = "not json";
 	const rating = await classifyPrompt("把这个函数改成异步的", false, catalog, DEFAULT_CONFIG, context());
 	expect(rating).toMatchObject({ difficulty: 3, source: "heuristic" });
-	expect(rating.judgeAttempt).toMatchObject({ model: catalog[0]!.key, ok: false, reason: "no JSON" });
+	expect(rating.judgeAttempts).toMatchObject([{ model: catalog[0]!.key, ok: false, reason: "no JSON" }]);
 	expect((await classifyPrompt("谢谢", false, catalog, DEFAULT_CONFIG, context())).difficulty).toBe(1);
 	expect((await classifyPrompt("把这个函数改成异步的", false, [], DEFAULT_CONFIG, context())).difficulty).toBe(3);
+});
+
+const primary = { ...catalog[0]!, key: "local/free-judge", isFree: true,
+	model: { ...catalog[0]!.model, id: "free-judge", provider: "local", api: "openai-completions" as const } };
+const backup = { ...catalog[0]!, key: "opencode-go/claude-haiku-5-5" };
+const preferred = { ...DEFAULT_CONFIG, classifierModels: [primary.key, backup.key] };
+
+test("a listed free judge rates without an output cap and skips the backup", async () => {
+	answer = '{"d":2}';
+	const callsBefore = judge.mock.calls.length;
+	const result = await classifyPrompt("Write a brief migration note", false, [backup, primary], preferred, context());
+	expect(result).toMatchObject({ difficulty: 2, classifierModel: primary.key, judgeAttempts: [{ model: primary.key, ok: true }] });
+	const calls = judge.mock.calls.slice(callsBefore);
+	expect(calls.map(([m]) => m.id)).toEqual(["free-judge"]);
+	const options = calls[0]![2]!;
+	expect(options.maxTokens).toBeUndefined();
+	expect(await options.onPayload?.({ max_tokens: 768, max_completion_tokens: 768, stream: true })).toEqual({ stream: true });
+
+	await classifyPrompt("Write a brief migration note", false, [primary], DEFAULT_CONFIG, context());
+	expect(judge.mock.calls.at(-1)?.[2]?.maxTokens).toBe(768);
+});
+
+test("the backup scores the current turn after the primary returns invalid JSON", async () => {
+	judge.mockImplementationOnce(async () => ({ content: [{ type: "text", text: "invalid" }] }));
+	answer = '{"d":4}';
+	const result = await classifyPrompt("Plan the database migration", false, [backup, primary], preferred, context());
+	expect(result).toMatchObject({
+		difficulty: 4,
+		classifierModel: backup.key,
+		judgeAttempts: [{ model: primary.key, ok: false, reason: "no JSON" }, { model: backup.key, ok: true }],
+	});
+	expect(judge.mock.calls.at(-1)?.[2]?.maxTokens).toBe(768);
+});
+
+test("the backup gets its own deadline after the primary times out", async () => {
+	vi.useFakeTimers();
+	try {
+		const entered = Promise.withResolvers<void>();
+		judge.mockImplementationOnce(async (_model, _ctx, options) => {
+			const aborted = Promise.withResolvers<void>();
+			options!.signal!.addEventListener("abort", aborted.resolve, { once: true });
+			entered.resolve();
+			await aborted.promise;
+			return { content: [] };
+		});
+		answer = '{"d":4}';
+		const pending = classifyPrompt("Plan the database migration", false, [backup, primary], preferred, context());
+		await entered.promise;
+		vi.advanceTimersByTime(preferred.classifierTimeoutMs);
+		expect(await pending).toMatchObject({
+			source: "llm", classifierModel: backup.key,
+			judgeAttempts: [{ model: primary.key, ok: false, reason: "timeout" }, { model: backup.key, ok: true }],
+		});
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+test("a blocked primary is skipped; two failures use the heuristic", async () => {
+	answer = '{"d":2}';
+	const direct = await classifyPrompt("Inspect the migration", false, [{ ...primary, judgeBlocked: true }, backup], preferred, context());
+	expect(direct).toMatchObject({ source: "llm", classifierModel: backup.key, judgeAttempts: [{ model: backup.key, ok: true }] });
+
+	answer = "invalid";
+	const result = await classifyPrompt("Inspect the migration", false, [backup, primary], preferred, context());
+	expect(result).toMatchObject({ source: "heuristic", difficulty: 3, judgeAttempts: [
+		{ model: primary.key, ok: false }, { model: backup.key, ok: false },
+	] });
 });
 
 test("heuristic domain follows the deliverable: paper polishing is writing, bug fixing is code", () => {
@@ -216,7 +285,7 @@ test("heuristic domain follows the deliverable: paper polishing is writing, bug 
 test("sends the rating instructions in the user message, since some gateways drop system prompts", async () => {
 	answer = '{"d":1}';
 	const rating = await classifyPrompt("SMTP 是啥", false, catalog, DEFAULT_CONFIG, context());
-	expect(rating.judgeAttempt).toMatchObject({ ok: true });
+	expect(rating.judgeAttempts).toMatchObject([{ ok: true }]);
 	const request = (judge.mock.calls.at(-1) as unknown as [unknown, { messages: { content: string }[] }])[1];
 	expect(request.messages[0]!.content).toContain("Rate the hardest requested step");
 	expect(request.messages[0]!.content).toContain("SMTP 是啥");

@@ -111,6 +111,10 @@ const RATE_LIMIT = /rate[ _-]limit|too many requests|(?:usage limit|quota) (?:re
 // Provider moderation rejected this conversation (e.g. Codex `invalid_prompt`). The block is tied to the
 // prompt, not the model's health, so it gets a short quarantine and the fallback leaves that provider.
 const PROMPT_POLICY = /\binvalid_prompt\b|flagged as potentially violating|violat\w* (?:our |the )?usage polic/i;
+// Antigravity's CLI reports output-safety failures as a trailing warning or a
+// finished turn with that warning as text. Treat it as prompt-bound moderation:
+// short quarantine and fail over outside the provider, never the same provider.
+const CONTENT_SAFETY = /blocked by content safety filters?|output retries exhausted after \d+ attempts?/i;
 const PROMPT_POLICY_QUARANTINE_MS = 10 * 60_000;
 // The model itself can't serve this account: missing, forbidden, or barred by a data policy.
 const MODEL_UNAVAILABLE = /unknown model|unsupported model|model_not_found|\bmodel\b[^.\n]{0,80}(?:not (?:found|enabled|supported|available)|does not exist|unsupported)|trains on request data|data policy|privacy|permission[ _](?:denied|error)|do(?:es)? not have (?:access|permission)|not enabled for/i;
@@ -703,12 +707,14 @@ export default function smartRouter(pi: ExtensionAPI): void {
 		const stableScene = Boolean(scene.large && (scene.manual ?? scene.auto ?? "general") === domain);
 		const classification = { ...rating, domain, holdCurrent: rating.holdCurrent &&
 			(rating.continued || lastDecision?.classification.domain === domain) };
-		const attempt = classification.judgeAttempt;
-		if (attempt) {
+		const attempts = classification.judgeAttempts;
+		if (attempts?.length) {
 			telemetry = loadTelemetry();
-			recordJudgeTelemetry(telemetry, attempt.model, attempt);
+			for (const attempt of attempts) {
+				recordJudgeTelemetry(telemetry, attempt.model, attempt);
+				if (!attempt.ok) lastScanAt = 0; // let the next prompt see the cooldown
+			}
 			saveTelemetry(telemetry);
-			if (!attempt.ok) lastScanAt = 0; // let the next prompt see the cooldown
 		}
 		const rawEffort = pi.getThinkingLevel();
 		const currentEffort: EffortLevel | undefined =
@@ -804,9 +810,19 @@ export default function smartRouter(pi: ExtensionAPI): void {
 
 		const sessionIdForReplay = ctx.sessionManager.getSessionId();
 		const turnModel = assistant.provider ? { provider: assistant.provider, api: assistant.api } : ctx.model;
+		const assistantText = assistant.stopReason === "stop"
+			? assistant.content.map((part) => (part.type === "text" ? part.text : "")).join("\n")
+			: "";
+		const safetyTextMatch = isAntigravityModel(turnModel) && /agent executor error:/i.test(assistantText)
+			? assistantText.match(CONTENT_SAFETY)
+			: undefined;
+		const safetyTextFailure = Boolean(safetyTextMatch);
 
-		if (key && assistant.stopReason === "error") {
-			const errMsg = assistant.errorMessage ?? "";
+		if (key && (assistant.stopReason === "error" || safetyTextFailure)) {
+			const errMsg = assistant.stopReason === "error"
+				? assistant.errorMessage ?? ""
+				: safetyTextMatch?.[0] ?? "";
+			if (safetyTextFailure && taskState?.active) taskState.lastStopReason = "error";
 			const status = assistant.errorStatus;
 
 			// Antigravity ACP replay limit error: never globally quarantine Gemini for 24h.
@@ -855,7 +871,7 @@ export default function smartRouter(pi: ExtensionAPI): void {
 			// A too-long conversation says nothing about the model; omp compacts and retries it.
 			if (isContextOverflow(assistant)) return;
 
-			const isPromptPolicy = PROMPT_POLICY.test(errMsg);
+			const isPromptPolicy = PROMPT_POLICY.test(errMsg) || CONTENT_SAFETY.test(errMsg);
 			const isUnavailable = status === 403 || status === 404 || MODEL_UNAVAILABLE.test(errMsg);
 			const isRateLimit = !isPromptPolicy && (status === 429 || RATE_LIMIT.test(errMsg));
 			const accountLimit = isRateLimit && ACCOUNT_LIMIT.test(errMsg);
@@ -886,7 +902,8 @@ export default function smartRouter(pi: ExtensionAPI): void {
 				// OMP walks `retry.fallbackChains` for this same failure right after turn_end. Switching here too
 				// makes OMP walk the chain of the router's pick instead, and two chains that point at each other
 				// ping-pong without end. Let OMP own in-turn recovery; the quarantine above steers the next route.
-				if (quarantineReason && !ompChainCovers(key)) {
+				// A safety notice emitted as normal text ends the turn without an OMP error to retry, so recover directly.
+				if (quarantineReason && (safetyTextFailure || !ompChainCovers(key))) {
 					const models = refreshCatalog(ctx, true);
 					// Same-provider siblings share the moderation layer that just refused this prompt.
 					const otherProviders = isPromptPolicy && turnModel?.provider

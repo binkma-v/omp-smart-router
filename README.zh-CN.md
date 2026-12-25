@@ -179,7 +179,7 @@ omp plugin marketplace update binkma-v && omp plugin upgrade omp-smart-router@bi
 | `allowedProviders` | `[]`（所有可用渠道） | 非空时，只允许列表中的渠道参与选模 |
 | `subscriptionProviders` | `anthropic`、`openai-codex`、`antigravity-cli`、`opencode-go` | 按套餐额度估算成本；如果某渠道用的是按量付费凭据，请将其从此列表移除 |
 | `opencodeGoPlan` | `"go"` | OpenCode Go 套餐档位（`"go"`、`"go-plus"`、`"go-teams"`），用于月度消耗计算 |
-| `classifierModels` | `[]`（自动） | 按顺序优先尝试的判断模型 |
+| `classifierModels` | `[]`（自动） | 按顺序尝试可用评分模型，每次尝试单独计时；列表中没有可用模型时自动选一个。 |
 | `allowTrainingModels` | `false` | 是否允许参与数据训练的 `*-contributor` 模型 |
 | `cacheKeepContextTokens` | `16000` | 超过该上下文长度时，在合格候选中强化 `d1–d2` 缓存保护 |
 | `switchHysteresis` | `0.14` | 从健康达标的当前模型切走所需的最小相对收益 |

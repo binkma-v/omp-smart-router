@@ -234,31 +234,53 @@ async function rateTurn(
 		return classifyHeuristic(trimmed, false, 0);
 	}
 
-	const judge = rankJudges(catalog, config)[0];
-	if (!judge) {
-		return fallbackRating(trimmed, hasImages, 0);
+	const ranked = rankJudges(catalog, config);
+	if (!ranked.length) return fallbackRating(trimmed, hasImages, 0);
+	const configured = ranked.filter((judge) => config.classifierModels.includes(judge.key));
+	const judges = configured.length ? configured : ranked.slice(0, 1);
+	const started = Date.now();
+	const judgeAttempts: NonNullable<Classification["judgeAttempts"]> = [];
+	// Bound prefill independently of the active session's context length.
+	const excerpt = trimmed.length > 1200 ? `${trimmed.slice(0, 900)}\n...\n${trimmed.slice(-250)}` : trimmed;
+
+	for (const judge of judges) {
+		const rating = await askJudge(judge, trimmed.length, excerpt, hasImages, config, ctx, history, judgeAttempts);
+		if (rating) return { ...rating, classifierMs: Date.now() - started, judgeAttempts };
 	}
 
+	return { ...fallbackRating(trimmed, hasImages, Date.now() - started), judgeAttempts };
+}
+
+async function askJudge(
+	judge: DiscoveredModel,
+	promptLength: number,
+	excerpt: string,
+	hasImages: boolean,
+	config: RouterConfig,
+	ctx: ExtensionContext,
+	history: PreviousTask[],
+	attempts: NonNullable<Classification["judgeAttempts"]>,
+): Promise<Classification | undefined> {
 	const started = Date.now();
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), config.classifierTimeoutMs);
 	const failed = (reason: string) => {
-		const ms = Date.now() - started;
-		return { ...fallbackRating(trimmed, hasImages, ms), judgeAttempt: { model: judge.key, ms, ok: false, reason } };
+		attempts.push({ model: judge.key, ms: Date.now() - started, ok: false, reason });
+		return undefined;
 	};
 
 	try {
 		const apiKey = await ctx.modelRegistry.getApiKey(judge.model);
+		if (controller.signal.aborted) return failed("timeout");
 		if (!apiKey) return failed("no api key");
-
-		// Bound prefill independently of the active session's context length.
-		const excerpt = trimmed.length > 1200 ? `${trimmed.slice(0, 900)}\n...\n${trimmed.slice(-250)}` : trimmed;
 		const recent = history.map(({ classification: task, toolTurns, failedTurns, response }) => ({
 			kind: task.kind, dom: task.domain, phase: task.phase, difficulty: task.difficulty,
 			goal: task.classifierModel === judge.key ? task.goal : undefined,
 			toolTurns, failedTurns, response, taskDifficulty: task.taskDifficulty,
 		}));
-		const meta = JSON.stringify({ chars: trimmed.length, images: hasImages, recent });
+		const meta = JSON.stringify({ chars: promptLength, images: hasImages, recent });
+		// A free judge the user listed explicitly may think as long as its deadline allows.
+		const uncapped = judge.isFree && judge.model.api === "openai-completions" && config.classifierModels.includes(judge.key);
 
 		const response = await completeSimple(
 			judge.model,
@@ -273,13 +295,22 @@ async function rateTurn(
 			{
 				apiKey,
 				disableReasoning: true,
-				// Some providers count internal reasoning toward this limit even in fast mode.
-				maxTokens: 768,
+				...(uncapped ? {
+					// Omit even an SDK-injected output cap; the judge deadline still applies.
+					onPayload(payload: unknown) {
+						const body = payload as Record<string, unknown>;
+						delete body.max_tokens;
+						delete body.max_completion_tokens;
+						return body;
+					},
+				} : { maxTokens: 768 }),
 				temperature: 0,
 				signal: controller.signal,
 			},
 		);
 
+		if (controller.signal.aborted) return failed("timeout");
+		if (response.stopReason === "error" || response.stopReason === "aborted") return failed("error");
 		const text = response.content
 			.filter((part): part is { type: "text"; text: string } => part.type === "text")
 			.map((part) => part.text)
@@ -287,8 +318,9 @@ async function rateTurn(
 
 		const parsed = parseClassifierJson(text);
 		const elapsed = Date.now() - started;
-		if (!parsed) return failed(response.stopReason === "error" ? "error" : "no JSON");
+		if (!parsed) return failed("no JSON");
 
+		attempts.push({ model: judge.key, ms: elapsed, ok: true });
 		return {
 			difficulty: parsed.d,
 			kind: parsed.k,
@@ -303,7 +335,6 @@ async function rateTurn(
 			goal: parsed.goal,
 			demand: parsed.demand,
 			uncertain: parsed.uncertain || (parsed.demand?.uncertainty ?? 0) >= 0.75,
-			judgeAttempt: { model: judge.key, ms: elapsed, ok: true },
 		};
 	} catch {
 		return failed(controller.signal.aborted ? "timeout" : "error");
@@ -331,7 +362,7 @@ export async function classifyPrompt(
 	if (prior && !hasImages && isContinuation(text)) {
 		return {
 			...prior, continued: true, source: "history", classifierMs: 0, easierTurns: 0, stepDown: false,
-			holdCurrent: hardPrior, judgeAttempt: undefined,
+			holdCurrent: hardPrior, judgeAttempts: undefined,
 		};
 	}
 	// An explicit new task must not inherit earlier goals or difficulty from the judge's metadata.
@@ -353,7 +384,7 @@ export async function classifyPrompt(
 		(running || priorTask?.response !== "answer" || related || SUPPLEMENT.test(text))) {
 		return {
 			...prior, continued: true, holdCurrent: true, stepDown: false, easierTurns: 0,
-			source: "history", classifierMs: rating.classifierMs, judgeAttempt: rating.judgeAttempt,
+			source: "history", classifierMs: rating.classifierMs, judgeAttempts: rating.judgeAttempts,
 		};
 	}
 	const baseline = related?.taskDifficulty ?? related?.difficulty ?? 1;
