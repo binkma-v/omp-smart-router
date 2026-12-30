@@ -362,7 +362,7 @@ export async function classifyPrompt(
 	if (prior && !hasImages && isContinuation(text)) {
 		return {
 			...prior, continued: true, source: "history", classifierMs: 0, easierTurns: 0, stepDown: false,
-			holdCurrent: hardPrior, judgeAttempts: undefined,
+			holdCurrent: hardPrior, domainInherited: true, judgeAttempts: undefined,
 		};
 	}
 	// An explicit new task must not inherit earlier goals or difficulty from the judge's metadata.
@@ -383,7 +383,7 @@ export async function classifyPrompt(
 		phase !== "verification" && phase !== "wrapup" &&
 		(running || priorTask?.response !== "answer" || related || SUPPLEMENT.test(text))) {
 		return {
-			...prior, continued: true, holdCurrent: true, stepDown: false, easierTurns: 0,
+			...prior, continued: true, holdCurrent: true, domainInherited: true, stepDown: false, easierTurns: 0,
 			source: "history", classifierMs: rating.classifierMs, judgeAttempts: rating.judgeAttempts,
 		};
 	}
@@ -406,6 +406,7 @@ export async function classifyPrompt(
 		easierTurns: stepDown ? 0 : easierTurns,
 		kind: inherited?.kind ?? rating.kind,
 		domain: rating.domain ?? inherited?.domain,
+		domainInherited: !rating.domain && Boolean(inherited?.domain),
 		taskDifficulty: Math.max(baseline, difficulty) as Difficulty,
 		continued: Boolean(related),
 		goal: rating.goal || related?.goal,

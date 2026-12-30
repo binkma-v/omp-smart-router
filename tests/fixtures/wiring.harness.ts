@@ -413,6 +413,70 @@ describe("extension wiring", () => {
 		expect(statuses.at(-1)).toMatch(/router: d4 · manual\/writing\/analysis ↪ · escalated \(tool_errors\) · anthropic\/claude-opus-5-5:/);
 	});
 
+	test("only clear predictions confirm or cancel a pending scene switch", async () => {
+		// Load only after the test judge has replaced the provider module.
+		const { default: smartRouter } = await import("../../src/index.ts");
+		const muse = model("opencode-go", "muse-ember-1.1-free", 40.8, true);
+		const opus = model("anthropic", "claude-opus-5-5", 59.1);
+		let session = "";
+		let entries: Record<string, unknown>[] = [];
+		let notice = "";
+		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
+		const ctx = {
+			agent: { kind: "main" }, hasUI: true, model: opus as unknown,
+			ui: { setStatus() {}, notify(text: string) { notice = text; } },
+			sessionManager: { getSessionId: () => session, getBranch: () => entries, getLeafId: () => entries.at(-1)?.id },
+			modelRegistry: { getAvailable: () => [muse, opus], getApiKey: async () => "key" },
+			getContextUsage: () => ({ tokens: 2_000 }),
+		};
+		let command!: (args: string, ctx: unknown) => Promise<void>;
+		let thinking = "medium";
+		smartRouter({
+			pi: { settings: {} },
+			on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, fn),
+			registerCommand: (_: string, { handler }: { handler: typeof command }) => { command = handler; },
+			appendEntry() {},
+			getThinkingLevel: () => thinking,
+			setThinkingLevel: (level: string) => { thinking = level; },
+			setModel: async (next: unknown) => { ctx.model = next; return true; },
+		} as never);
+		const fire = (name: string, event: unknown = {}) => handlers.get(name)!(event, ctx);
+
+		const code = { dom: "code", d: 3, k: "code" };
+		const writing = { dom: "writing", d: 3, k: "research" };
+		const hardCode = { ...code, d: 5 };
+		const hardWriting = { ...writing, d: 5 };
+		const cases: [name: string, turns: (string | Record<string, unknown>)[], scene: string][] = [
+			["two in a row", [code, writing, writing], "writing"],
+			["continuation in between", [code, writing, "继续", writing], "writing"],
+			["continuations are not a second vote", [code, writing, "继续", "继续"], "code"],
+			["general question in between", [code, writing, { dom: "general", d: 2, k: "qa" }, writing], "writing"],
+			["uncertain rating in between", [code, writing, { ...writing, uncertain: true }, writing], "writing"],
+			["rating without a domain in between", [code, writing, { d: 1, k: "code", follow: true }, writing], "writing"],
+			["short addition to a hard task in between", [hardCode, hardWriting, { ...code, d: 2, follow: true }, hardWriting], "writing"],
+			["independent edit in the current scene", [hardCode, hardWriting, { ...code, d: 2 }, hardWriting], "code"],
+			["current scene in between", [code, writing, code, writing], "code"],
+		];
+		for (const [name, turns, scene] of cases) {
+			session = name;
+			entries = [];
+			await fire("session_switch");
+			for (const [i, turn] of turns.entries()) {
+				const prompt = typeof turn === "string" ? turn : `step ${i}`;
+				judgeReply = typeof turn === "string" ? "not json" : JSON.stringify({ out: "m", ...turn });
+				await fire("before_agent_start", { reason: "prompt", prompt });
+				entries.push(
+					{ type: "message", id: `u${i}`, message: { role: "user", content: prompt } },
+					{ type: "message", id: `a${i}`, message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done." }] } },
+				);
+				await fire("turn_start");
+				await fire("agent_end");
+			}
+			await command("scene", ctx);
+			expect([name, notice.match(/auto\/(\w+)/)?.[1]]).toEqual([name, scene]);
+		}
+	});
+
 	test("antigravity context hook trims/summarizes >150KB replays, locks prefix, and recovers without 24h quarantine", async () => {
 		// Load only after the test judge has replaced the provider module.
 		const { default: smartRouter } = await import("../../src/index.ts");

@@ -135,6 +135,8 @@ export interface Classification {
 	kind: TaskKind;
 	/** Work domain for external-score routing; optional for older classifications. */
 	domain?: TaskDomain;
+	/** The domain was copied from the previous task, not judged for this turn. */
+	domainInherited?: boolean;
 	outputScale: OutputScale;
 	expectedOutputTokens: number;
 	classifierMs: number;

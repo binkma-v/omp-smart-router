@@ -84,18 +84,17 @@ function sceneLabel(scene: SceneState): string {
 	return scene.manual ? `manual/${scene.manual}` : `auto/${scene.auto ?? "general"}`;
 }
 
-// A side question or a single conflicting prediction shouldn't move a long session.
+// A side question or a single conflicting prediction shouldn't move a long session. Turns without a
+// clear prediction of their own (inherited, uncertain, general) neither confirm nor cancel a pending switch.
 function selectScene(scene: SceneState, rating: Classification, longContext: boolean): TaskDomain {
 	const predicted = rating.domain ?? domainForKind(rating.kind);
-	if (!scene.manual && !rating.holdCurrent && !rating.uncertain && predicted !== "general") {
+	if (!scene.manual && !rating.holdCurrent && !rating.uncertain && !rating.domainInherited && predicted !== "general") {
 		if (!scene.auto || scene.auto === predicted || scene.pending === predicted) {
 			scene.auto = predicted;
 			scene.pending = undefined;
 		} else {
 			scene.pending = predicted;
 		}
-	} else {
-		scene.pending = undefined;
 	}
 	scene.large ||= longContext || (rating.taskDifficulty ?? rating.difficulty) >= 4;
 	return scene.manual ?? scene.auto ?? predicted;

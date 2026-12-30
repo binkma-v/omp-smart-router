@@ -83,7 +83,7 @@ Scene selection and model routing are **two independent axes**, both automatic b
 | `/router on` | Preserved | Resumes automatic routing |
 | `/router off` | — | Globally disabled |
 
-- **Sticky scenes**: auto-switching scenes requires two consecutive predictions of another specific domain, so a quick side edit never flips a writing session.
+- **Sticky scenes**: auto-switching scenes requires two predictions of the same new domain with no other specific domain in between, so a quick side edit never flips a writing session. "Continue", short additions to a hard task, general questions and uncertain ratings neither count toward a switch nor cancel one.
 - **Hard-task stability**: during high-difficulty or long-context sessions, a healthy incumbent that still qualifies stays put; short follow-up additions to an unfinished hard task keep its model and effort instead of downgrading. Use omp's native `/btw` for unrelated questions you want to keep out of main history.
 - **Per-scene model pools**: restrict router candidates for specific scenes via `sceneModels` (e.g. limiting `writing` to your preferred prose models). Not an access control—if a pool has no usable model, the main model stays unchanged with a warning and subagent spawns are blocked.
 
